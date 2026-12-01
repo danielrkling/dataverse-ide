@@ -4,9 +4,13 @@ Dataverse IDE ships its own chat harness instead of using the VS Code Chat
 service. The **AI Chat** extension provides:
 
 - a **sidebar view** and a **full editor tab** that show the same conversation;
-- an agent loop with workspace tools (`read_file`, `write_file`,
-  `list_directory`, `create_directory`, `delete_file`, `move_file`,
-  `get_file_info`, `search_files`, `open_file`);
+- an agent loop powered by TanStack AI, with workspace tools (`read_file`,
+  `read_files`, `write_file`, `edit_file`, `apply_patch`, `list_directory`,
+  `create_directory`, `delete_file`, `move_file`, `get_file_info`,
+  `find_files`, `search_files`, `open_file`);
+- token-aware tool results, `.gitignore` filtering, and context compaction;
+- Markdown rendering with TanStack Markdown and syntax highlighting with
+  TanStack Highlight;
 - chat history stored in the shared `dataverse-ide` IndexedDB database;
 - commands and settings for the endpoint, model, proxy, and API key.
 
@@ -41,7 +45,8 @@ The extension works with services that expose an OpenAI-compatible
 1. Click **⚙** in the chat header (or run **AI Chat: Set API Key**).
 2. Set **API base URL** and **Model**.
 3. Click **Set API Key** and paste the key. It is stored in the browser's
-   secret storage, not in workspace settings.
+   secret storage (the shared `dataverse-ide` IndexedDB database, unencrypted),
+   not in workspace settings. Use **AI Chat: Clear API Key** on shared machines.
 4. Start typing.
 
 The model setting accepts a comma-separated list; the first entry is used.
@@ -115,12 +120,18 @@ responses are non-streaming.
 
 **Enable workspace tools** is on by default. The agent can call:
 
-- `read_file` — read a UTF-8 text file (up to 256 KB)
-- `read_files` — read several files in one call (up to 20 files, 512 KB total)
+- `read_file` — read a UTF-8 text file; `startLine`/`endLine` read only a
+  section of a large file
+- `read_files` — read several files in one call (up to 20 files), optionally
+  reading the same line range from each
 - `write_file` — create or replace a UTF-8 text file, creating parent folders
+- `edit_file` — replace an exact span of text in an existing file; the
+  whitespace-tolerant fallback handles small indentation differences, and
+  `replaceAll` replaces every exact occurrence
+- `apply_patch` — apply a unified diff to an existing file
 - `list_directory` — list a workspace directory; `recursive: true` returns every
   nested path in one call, and `includeIgnored: true` descends into
-  `node_modules`, `.git`, `dist`, and similar folders
+  `node_modules`, `.git`, `_git`, `dist`, and similar folders
 - `create_directory` — create a folder and missing parents
 - `delete_file` — delete a file, or a folder with `recursive: true`
 - `move_file` — move or rename a file or folder
@@ -132,13 +143,16 @@ responses are non-streaming.
 - `open_file` — open a file in the editor and jump to a line
 
 Paths are relative to the workspace root and cannot escape it. **Confirm file
-writes** asks before a tool writes, moves, or deletes anything. **Max agent
-steps** bounds the model/tool loop (1–60). Tool cards in the transcript show the
-arguments and result for each call.
+writes** asks before a tool writes, edits, patches, moves, or deletes anything.
+**Max agent steps** bounds the model/tool loop (1–60). Tool cards in the
+transcript show the arguments and result for each call.
 
 The tools operate on the IDE's mounted workspace (OPFS or File System Access),
-not on a Node `workspace/` directory. While tools are enabled, requests are
-non-streaming, so the answer appears as the tool loop progresses.
+not on a Node `workspace/` directory. Tool results are clipped by token budget,
+large files should be read with `read_file` line ranges, and `search_files` /
+`find_files` / `list_directory` respect `.gitignore` unless `includeIgnored` is
+set. The tool loop streams, so text and tool calls appear as the model produces
+them; a configured pass-through proxy remains non-streaming.
 
 ## Chats and history
 
@@ -151,8 +165,39 @@ it. Chats are persisted after each turn, so closing the tab does not lose them.
 ## Context
 
 With **Include active editor** enabled, each request includes the active file
-(only the selection, when there is one). **Max context characters** caps the
-total context. Set it to `0` to send only the conversation and the prompt.
+(only the selection, when there is one). **Max context characters** caps that
+editor context. Set it to `0` to send only the conversation and the prompt.
+
+**Max context tokens** is the approximate input budget for the whole agent
+request. When the history plus tool results would exceed it, TanStack AI's
+compaction middleware clears old tool output first, then evicts the oldest
+turns. Raise it for a large-context model; lower it for a small local model.
+The full saved transcript is never rewritten.
+
+## Token and request budgets
+
+The agent enforces client-side guardrails before each model call:
+
+- **Daily token budget** (default 5,000,000) — stops starting new calls when
+  the provider-reported total for today reaches the budget.
+- **Tokens per minute** (default 500,000) — waits briefly or refuses a call
+  when the rolling one-minute total would exceed the limit.
+- **Requests per minute** (default 120) — one model call counts as one
+  request; each tool step is another request.
+- **Max run tokens** (default 300,000) — caps the total billed tokens for one
+  chat request, across all model calls and tool steps.
+- **Max context tokens** (default 30,000) — compaction budget per model call.
+
+The counters are stored in browser storage, reset at local midnight, and are
+shared by tabs in the same browser profile. They are a guardrail, not a billing
+ledger: the provider dashboard remains the source of truth, and a shared API key
+across browsers/users needs server-side accounting. **AI Chat: Diagnose** shows
+today's total, the last-minute totals, and the per-run budget.
+
+For a 5M/day budget, `maxRunTokens` is the main dial: 300k allows roughly 16
+full-budget runs per day; 150k allows roughly 33, and 100k roughly 50. Keep
+tool results small and let compaction clear old tool output rather than
+re-reading the same files.
 
 **Environment context** (`dataverseIde.ai-chat.environmentContext`) is an
 optional free-form description of the project the agent is working in, for
@@ -167,6 +212,14 @@ It is appended to the system prompt together with the workspace root URI, so
 the agent does not have to spend tool calls discovering the layout. This is
 per-window configuration (put it in workspace settings to keep it with the
 project).
+
+## Rendering
+
+Chat Markdown is rendered with TanStack Markdown, and fenced code blocks are
+syntax-highlighted with TanStack Highlight (TypeScript, JavaScript, TSX/JSX,
+JSON, HTML, CSS, shell, C#, PowerShell, SQL, YAML, and Markdown). Raw HTML from
+the model is escaped, executable URLs are removed, and the final HTML still
+passes through DOMPurify.
 
 ## Commands
 
@@ -201,8 +254,12 @@ project).
 
 ## Limitations
 
-- Responses stream only when workspace tools are disabled and no proxy is
-  configured. Tool loops and Power Automate proxies are non-streaming.
-- There is no image input, inline diff preview, or automatic retry. Failed
-  requests surface the endpoint's error message in the transcript.
+- Responses and tool calls stream unless a pass-through proxy is configured.
+  Power Automate proxies are non-streaming and are replayed after the response
+  completes.
+- There is no image input or inline diff preview. Failed requests surface the
+  endpoint's error message in the transcript; rate-limited requests are retried
+  automatically.
 - History is scoped per workspace root and is not synced across browsers.
+- `read_file` still rejects files larger than 256 KB, even when a line range is
+  requested. Use `search_files` or read a smaller file.

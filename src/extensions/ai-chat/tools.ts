@@ -1,6 +1,13 @@
 import type * as vscodeType from "vscode";
 
-import type { OpenAiToolCall, OpenAiToolDefinition } from "./client.js";
+import { toolDefinition, type AnyTool } from "@tanstack/ai";
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import { applyPatch } from "diff";
+import ignore from "ignore";
+import pLimit from "p-limit";
+import { estimateTokenCount, sliceByTokens } from "tokenx";
+import * as v from "valibot";
+
 import { globToRegExp, isGlobPattern, matchesFindPattern } from "./globMatch.js";
 import { MAX_TOOL_FILE_BYTES, type AiChatSettings } from "./settings.js";
 
@@ -10,6 +17,9 @@ import { MAX_TOOL_FILE_BYTES, type AiChatSettings } from "./settings.js";
  * Every path is validated to stay inside the workspace root, file reads are
  * size/binary capped, and destructive operations honour the "confirm file
  * writes" setting with a modal confirmation.
+ *
+ * Results are clipped by token budget, not just character count. A single
+ * read_file/read_files call can otherwise fill the whole context window.
  */
 
 export type ToolResult = {
@@ -21,9 +31,20 @@ export type ToolResult = {
   declined?: boolean;
 };
 
+type ToolPayload = {
+  ok: boolean;
+  summary: string;
+  declined?: boolean;
+  error?: string;
+  [key: string]: unknown;
+};
+
+type IgnoreMatcher = ReturnType<typeof ignore>;
+
 const SEARCH_SKIP_DIRECTORIES = new Set([
   "node_modules",
   ".git",
+  "_git",
   ".hg",
   ".svn",
   "dist",
@@ -38,269 +59,326 @@ const SEARCH_SKIP_DIRECTORIES = new Set([
 const SEARCH_MAX_FILES = 4000;
 const SEARCH_MAX_RESULTS = 500;
 const SEARCH_MAX_PATH_MATCHES = 100;
-const SEARCH_LINE_MAX_CHARACTERS = 400;
+const SEARCH_LINE_MAX_CHARACTERS = 240;
+const SEARCH_MAX_TOKENS = 4000;
 const FIND_MAX_RESULTS = 500;
+const FIND_MAX_TOKENS = 3000;
 
+const READ_FILE_MAX_TOKENS = 4000;
 const READ_FILES_MAX_PATHS = 20;
-const READ_FILES_TOTAL_CHARACTERS = 512 * 1024;
+const READ_FILES_TOTAL_TOKENS = 8000;
 
-const LIST_DEFAULT_MAX_ENTRIES = 2000;
+const LIST_DEFAULT_MAX_ENTRIES = 1000;
 const LIST_HARD_MAX_ENTRIES = 10000;
+const LIST_MAX_TOKENS = 4000;
 
-const PATH_PARAMETER = {
-  type: "string",
-  description: "Relative path from the workspace root, for example: src/index.ts",
-} as const;
+const IGNORE_CACHE = new Map<string, { mtime: number; matcher: IgnoreMatcher | undefined }>();
 
-export const WORKSPACE_TOOLS: OpenAiToolDefinition[] = [
-  {
-    type: "function",
-    function: {
-      name: "read_file",
-      description:
-        "Read a UTF-8 text file from the workspace. Returns the file content. Paths are relative to the workspace root.",
-      parameters: {
-        type: "object",
-        properties: { path: PATH_PARAMETER },
-        required: ["path"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "read_files",
-      description:
-        "Read several UTF-8 text files in one call. Prefer this over multiple read_file calls when you already know which files you need. Paths are relative to the workspace root.",
-      parameters: {
-        type: "object",
-        properties: {
-          paths: {
-            type: "array",
-            items: { type: "string" },
-            description: 'Relative file paths, for example ["src/index.ts", "README.md"].',
-          },
-        },
-        required: ["paths"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "write_file",
-      description:
-        "Create or replace a UTF-8 text file in the workspace. Creates missing parent directories. Paths are relative to the workspace root.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: PATH_PARAMETER,
-          content: {
-            type: "string",
-            description: "Full UTF-8 text content to write.",
-          },
-        },
-        required: ["path", "content"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "list_directory",
-      description:
-        "List files and subdirectories in a workspace directory. Set recursive to true to list every nested file in one call. Use '.' for the workspace root.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Optional relative directory path. Defaults to '.'.",
-          },
-          recursive: {
-            type: "boolean",
-            description:
-              "Walk all nested directories and return a flat list of paths. Defaults to false.",
-          },
-          includeIgnored: {
-            type: "boolean",
-            description:
-              "When recursive, also descend into node_modules, .git, dist, and similar folders. Defaults to false.",
-          },
-          maxEntries: {
-            type: "number",
-            description: `Maximum number of entries to return when recursive (default ${LIST_DEFAULT_MAX_ENTRIES}, maximum ${LIST_HARD_MAX_ENTRIES}).`,
-          },
-        },
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "create_directory",
-      description:
-        "Create a directory (and any missing parents) in the workspace. Paths are relative to the workspace root.",
-      parameters: {
-        type: "object",
-        properties: { path: PATH_PARAMETER },
-        required: ["path"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "delete_file",
-      description:
-        "Delete a file, or a directory when recursive is true. Paths are relative to the workspace root.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: PATH_PARAMETER,
-          recursive: {
-            type: "boolean",
-            description: "Delete a directory and everything inside it. Defaults to false.",
-          },
-        },
-        required: ["path"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "move_file",
-      description:
-        "Move or rename a file or directory inside the workspace. Creates missing parent directories for the destination.",
-      parameters: {
-        type: "object",
-        properties: {
-          from: PATH_PARAMETER,
-          to: {
-            type: "string",
-            description: "Destination path relative to the workspace root.",
-          },
-        },
-        required: ["from", "to"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "get_file_info",
-      description:
-        "Return metadata (type, size, modified time) for a file or directory in the workspace.",
-      parameters: {
-        type: "object",
-        properties: { path: PATH_PARAMETER },
-        required: ["path"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "find_files",
-      description:
-        "Find files and folders by name or glob pattern (for example App.tsx, *.css, **/*.tsx, src/**). Returns matching paths. Use this instead of search_files when you are looking for a filename.",
-      parameters: {
-        type: "object",
-        properties: {
-          pattern: {
-            type: "string",
-            description: "Filename substring or glob pattern. Glob supports *, ?, and **.",
-          },
-          path: {
-            type: "string",
-            description: "Optional relative directory to search. Defaults to the workspace root.",
-          },
-          includeIgnored: {
-            type: "boolean",
-            description:
-              "Also search node_modules, .git, dist, and similar folders. Defaults to false.",
-          },
-          maxResults: {
-            type: "number",
-            description: "Maximum number of matches to return (default 100, maximum 500).",
-          },
-        },
-        required: ["pattern"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "search_files",
-      description:
-        "Search text files in the workspace for a string or regular expression. Returns matching paths, line numbers, and line text. Plain-text queries also match file paths. For filenames use find_files.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Text to search for (or a regular expression when isRegex is true).",
-          },
-          path: {
-            type: "string",
-            description: "Optional relative directory to search. Defaults to the workspace root.",
-          },
-          isRegex: {
-            type: "boolean",
-            description: "Treat query as a JavaScript regular expression. Defaults to false.",
-          },
-          maxResults: {
-            type: "number",
-            description: `Maximum number of matches to return (default 100, maximum ${SEARCH_MAX_RESULTS}).`,
-          },
-        },
-        required: ["query"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "open_file",
-      description:
-        "Open a workspace file in the editor and optionally jump to a 1-based line number. Use this to show the user a relevant file.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: PATH_PARAMETER,
-          line: {
-            type: "number",
-            description: "Optional 1-based line number to reveal.",
-          },
-        },
-        required: ["path"],
-        additionalProperties: false,
-      },
-    },
-  },
-];
+function schema<T extends v.GenericSchema>(value: T) {
+  return toStandardJsonSchema(value);
+}
+
+const PATH_SCHEMA = v.pipe(
+  v.string(),
+  v.description("Relative path from the workspace root, for example: src/index.ts"),
+);
+
+const LINE_SCHEMA = v.pipe(v.number(), v.integer(), v.minValue(1));
+
+const readFileDef = toolDefinition({
+  name: "read_file",
+  description:
+    "Read a UTF-8 text file from the workspace. Use startLine/endLine (1-based, inclusive) " +
+    "to read only a relevant section of a large file. Returns the content plus line metadata. " +
+    "Paths are relative to the workspace root.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      startLine: v.optional(LINE_SCHEMA),
+      endLine: v.optional(LINE_SCHEMA),
+    }),
+  ),
+});
+
+const readFilesDef = toolDefinition({
+  name: "read_files",
+  description:
+    "Read several UTF-8 text files in one call. Prefer this over multiple read_file calls when " +
+    "you already know which files you need. Optionally pass startLine/endLine to read the same " +
+    "line range from every file. Paths are relative to the workspace root.",
+  inputSchema: schema(
+    v.object({
+      paths: v.pipe(
+        v.array(v.string()),
+        v.description('Relative file paths, for example ["src/index.ts", "README.md"].'),
+      ),
+      startLine: v.optional(LINE_SCHEMA),
+      endLine: v.optional(LINE_SCHEMA),
+    }),
+  ),
+});
+
+const writeFileDef = toolDefinition({
+  name: "write_file",
+  description:
+    "Create or replace a UTF-8 text file in the workspace. Creates missing parent directories. " +
+    "Prefer edit_file for small changes to an existing file; use write_file only for new files " +
+    "or full rewrites. Paths are relative to the workspace root.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      content: v.pipe(v.string(), v.description("Full UTF-8 text content to write.")),
+    }),
+  ),
+});
+
+const editFileDef = toolDefinition({
+  name: "edit_file",
+  description:
+    "Replace an exact span of text in an existing workspace file. Prefer this over write_file " +
+    "for small changes: pass the old text and the replacement text. If the exact text is not " +
+    "found, a fuzzy match is attempted. Set replaceAll to replace every exact occurrence.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      oldString: v.pipe(
+        v.string(),
+        v.minLength(1),
+        v.description(
+          "Exact text to find in the file. Include enough surrounding context to be unique.",
+        ),
+      ),
+      newString: v.pipe(
+        v.string(),
+        v.description("Replacement text. Use an empty string to delete."),
+      ),
+      replaceAll: v.optional(
+        v.pipe(v.boolean(), v.description("Replace every exact occurrence. Defaults to false.")),
+      ),
+    }),
+  ),
+});
+
+const applyPatchDef = toolDefinition({
+  name: "apply_patch",
+  description:
+    "Apply a unified diff patch to an existing workspace file. Use this for multi-hunk edits. " +
+    "The patch must apply cleanly (a small fuzz factor is allowed). Paths are relative to the " +
+    "workspace root.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      patch: v.pipe(
+        v.string(),
+        v.minLength(1),
+        v.description("Unified diff text with @@ hunks, as produced by git diff."),
+      ),
+    }),
+  ),
+});
+
+const listDirectoryDef = toolDefinition({
+  name: "list_directory",
+  description:
+    "List files and subdirectories in a workspace directory. Set recursive to true to list every " +
+    "nested file in one call. Use '.' for the workspace root. Respects .gitignore unless " +
+    "includeIgnored is true.",
+  inputSchema: schema(
+    v.object({
+      path: v.optional(
+        v.pipe(v.string(), v.description("Optional relative directory path. Defaults to '.'.")),
+      ),
+      recursive: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description(
+            "Walk all nested directories and return a flat list of paths. Defaults to false.",
+          ),
+        ),
+      ),
+      includeIgnored: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description(
+            "When recursive, also descend into node_modules, .git, _git, dist, and similar folders. Defaults to false.",
+          ),
+        ),
+      ),
+      maxEntries: v.optional(
+        v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(1),
+          v.description(
+            `Maximum number of entries to return when recursive (default ${LIST_DEFAULT_MAX_ENTRIES}, maximum ${LIST_HARD_MAX_ENTRIES}).`,
+          ),
+        ),
+      ),
+    }),
+  ),
+});
+
+const createDirectoryDef = toolDefinition({
+  name: "create_directory",
+  description:
+    "Create a directory (and any missing parents) in the workspace. Paths are relative to the workspace root.",
+  inputSchema: schema(v.object({ path: PATH_SCHEMA })),
+});
+
+const deleteFileDef = toolDefinition({
+  name: "delete_file",
+  description:
+    "Delete a file, or a directory when recursive is true. Paths are relative to the workspace root.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      recursive: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description("Delete a directory and everything inside it. Defaults to false."),
+        ),
+      ),
+    }),
+  ),
+});
+
+const moveFileDef = toolDefinition({
+  name: "move_file",
+  description:
+    "Move or rename a file or directory inside the workspace. Creates missing parent directories for the destination.",
+  inputSchema: schema(
+    v.object({
+      from: PATH_SCHEMA,
+      to: v.pipe(v.string(), v.description("Destination path relative to the workspace root.")),
+    }),
+  ),
+});
+
+const getFileInfoDef = toolDefinition({
+  name: "get_file_info",
+  description:
+    "Return metadata (type, size, modified time) for a file or directory in the workspace.",
+  inputSchema: schema(v.object({ path: PATH_SCHEMA })),
+});
+
+const findFilesDef = toolDefinition({
+  name: "find_files",
+  description:
+    "Find files and folders by name or glob pattern (for example App.tsx, *.css, **/*.tsx, src/**). " +
+    "Returns matching paths. Use this instead of search_files when you are looking for a filename. " +
+    "Respects .gitignore unless includeIgnored is true.",
+  inputSchema: schema(
+    v.object({
+      pattern: v.pipe(
+        v.string(),
+        v.description("Filename substring or glob pattern. Glob supports *, ?, and **."),
+      ),
+      path: v.optional(
+        v.pipe(
+          v.string(),
+          v.description("Optional relative directory to search. Defaults to the workspace root."),
+        ),
+      ),
+      includeIgnored: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description(
+            "Also search node_modules, .git, _git, dist, and similar folders. Defaults to false.",
+          ),
+        ),
+      ),
+      maxResults: v.optional(
+        v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(1),
+          v.description(
+            `Maximum number of matches to return (default 100, maximum ${FIND_MAX_RESULTS}).`,
+          ),
+        ),
+      ),
+    }),
+  ),
+});
+
+const searchFilesDef = toolDefinition({
+  name: "search_files",
+  description:
+    "Search text files in the workspace for a string or regular expression. Returns matching paths, " +
+    "line numbers, and line text. Plain-text queries also match file paths. For filenames use " +
+    "find_files. Respects .gitignore unless includeIgnored is true.",
+  inputSchema: schema(
+    v.object({
+      query: v.pipe(
+        v.string(),
+        v.description("Text to search for (or a regular expression when isRegex is true)."),
+      ),
+      path: v.optional(
+        v.pipe(
+          v.string(),
+          v.description("Optional relative directory to search. Defaults to the workspace root."),
+        ),
+      ),
+      isRegex: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description("Treat query as a JavaScript regular expression. Defaults to false."),
+        ),
+      ),
+      includeIgnored: v.optional(
+        v.pipe(
+          v.boolean(),
+          v.description(
+            "Also search node_modules, .git, _git, dist, and similar folders. Defaults to false.",
+          ),
+        ),
+      ),
+      maxResults: v.optional(
+        v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(1),
+          v.description(
+            `Maximum number of matches to return (default 100, maximum ${SEARCH_MAX_RESULTS}).`,
+          ),
+        ),
+      ),
+    }),
+  ),
+});
+
+const openFileDef = toolDefinition({
+  name: "open_file",
+  description:
+    "Open a workspace file in the editor and optionally jump to a 1-based line number. Use this to show the user a relevant file.",
+  inputSchema: schema(
+    v.object({
+      path: PATH_SCHEMA,
+      line: v.optional(
+        v.pipe(
+          v.number(),
+          v.integer(),
+          v.minValue(1),
+          v.description("Optional 1-based line number to reveal."),
+        ),
+      ),
+    }),
+  ),
+});
 
 export const WORKSPACE_TOOL_PROMPT =
   "You can inspect and modify the current workspace using tools: read_file, read_files, " +
-  "write_file, list_directory, create_directory, delete_file, move_file, get_file_info, " +
-  "find_files, search_files, and open_file. All paths are relative to the workspace root. " +
-  "Prefer read_files when you need several files, and list_directory with recursive: true " +
-  "to enumerate nested files in one call. Use find_files for filenames or glob patterns, " +
-  "and search_files for file contents. Use list_directory, find_files, search_files, and " +
-  "read_file before writing, and never attempt to access paths outside the workspace. " +
-  "After using tools, summarize what changed.";
+  "write_file, edit_file, apply_patch, list_directory, create_directory, delete_file, move_file, " +
+  "get_file_info, find_files, search_files, and open_file. All paths are relative to the workspace " +
+  "root. Use read_file with startLine/endLine to inspect a large file without reading all of it, " +
+  "and read_files when you need several files. Prefer edit_file for small changes and apply_patch " +
+  "for multi-hunk edits; use write_file only for new files or full rewrites. Use find_files for " +
+  "filenames or glob patterns, and search_files for file contents. Use list_directory, find_files, " +
+  "search_files, and read_file before writing, and never attempt to access paths outside the " +
+  "workspace. Batch independent reads with read_files, avoid reading the same file twice, and " +
+  "read only the matching line ranges after a search. After each tool result, either call another " +
+  "tool or give the final answer; do not end the turn after a tool call. After using tools, " +
+  "summarize what changed.";
 
 function workspaceToolUri(
   vscode: typeof vscodeType,
@@ -362,68 +440,6 @@ async function ensureWorkspaceDirectory(
   }
 }
 
-function stringArgument(args: Record<string, unknown>, name: string): string {
-  const value = args[name];
-
-  if (typeof value !== "string") {
-    throw new Error(`Missing or invalid string argument: ${name}`);
-  }
-
-  return value;
-}
-
-function stringArrayArgument(args: Record<string, unknown>, name: string): string[] {
-  const value = args[name];
-
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
-    throw new Error(`Missing or invalid string array argument: ${name}`);
-  }
-
-  return value as string[];
-}
-
-function optionalStringArgument(args: Record<string, unknown>, name: string): string | undefined {
-  const value = args[name];
-
-  if (value == null) {
-    return undefined;
-  }
-
-  if (typeof value !== "string") {
-    throw new Error(`Invalid string argument: ${name}`);
-  }
-
-  return value;
-}
-
-function booleanArgument(args: Record<string, unknown>, name: string, fallback: boolean): boolean {
-  const value = args[name];
-
-  if (value == null) {
-    return fallback;
-  }
-
-  if (typeof value !== "boolean") {
-    throw new Error(`Invalid boolean argument: ${name}`);
-  }
-
-  return value;
-}
-
-function numberArgument(args: Record<string, unknown>, name: string, fallback: number): number {
-  const value = args[name];
-
-  if (value == null) {
-    return fallback;
-  }
-
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error(`Invalid number argument: ${name}`);
-  }
-
-  return value;
-}
-
 function isDirectoryType(type: vscodeType.FileType): boolean {
   // FileType.Directory === 2. Keep this numeric so the helper stays free of a
   // runtime `vscode` import.
@@ -445,23 +461,22 @@ async function confirmMutation(
   return choice === action;
 }
 
-function failure(error: unknown): ToolResult {
-  const message = error instanceof Error ? error.message : String(error);
-
-  return {
-    content: JSON.stringify({ error: message }),
-    ok: false,
-    summary: message,
-  };
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-function decline(reason: string): ToolResult {
-  return {
-    content: JSON.stringify({ error: reason }),
-    ok: false,
-    summary: reason,
-    declined: true,
-  };
+function success(summary: string, data: Record<string, unknown> = {}): ToolPayload {
+  return { ok: true, summary, ...data };
+}
+
+function failure(error: unknown): ToolPayload {
+  const message = errorText(error);
+
+  return { ok: false, summary: message, error: message };
+}
+
+function decline(reason: string): ToolPayload {
+  return { ok: false, declined: true, summary: reason, error: reason };
 }
 
 async function readTextFile(
@@ -477,7 +492,8 @@ async function readTextFile(
 
   if (stat.size > MAX_TOOL_FILE_BYTES) {
     throw new Error(
-      `File is too large to read (${stat.size} bytes; limit ${MAX_TOOL_FILE_BYTES}).`,
+      `File is too large to read (${stat.size} bytes; limit ${MAX_TOOL_FILE_BYTES}). ` +
+        "Use read_file with startLine/endLine on a smaller file, or search first.",
     );
   }
 
@@ -498,6 +514,114 @@ async function readTextFile(
   return content;
 }
 
+function selectLines(
+  content: string,
+  startLine?: number,
+  endLine?: number,
+): { content: string; startLine: number; endLine: number; totalLines: number } {
+  const lines = content.split(/\r?\n/);
+  const totalLines = lines.length;
+  const start = Math.min(Math.max(1, startLine ?? 1), totalLines);
+  const end = Math.min(Math.max(start, endLine ?? totalLines), totalLines);
+
+  return {
+    content: lines.slice(start - 1, end).join("\n"),
+    startLine: start,
+    endLine: end,
+    totalLines,
+  };
+}
+
+function clipTextToTokens(
+  text: string,
+  maxTokens: number,
+): { text: string; tokens: number; truncated: boolean } {
+  const tokens = estimateTokenCount(text);
+
+  if (tokens <= maxTokens) {
+    return { text, tokens, truncated: false };
+  }
+
+  return {
+    text: `${sliceByTokens(text, 0, maxTokens)}\n… (truncated)`,
+    tokens: maxTokens,
+    truncated: true,
+  };
+}
+
+function trimItemsByTokens<T>(
+  items: readonly T[],
+  maxTokens: number,
+): { items: T[]; truncated: boolean } {
+  const result: T[] = [];
+  let total = 0;
+
+  for (const item of items) {
+    const itemTokens = estimateTokenCount(JSON.stringify(item));
+
+    if (result.length > 0 && total + itemTokens > maxTokens) {
+      return { items: result, truncated: true };
+    }
+
+    total += itemTokens;
+    result.push(item);
+  }
+
+  return { items: result, truncated: false };
+}
+
+async function loadWorkspaceIgnore(
+  vscode: typeof vscodeType,
+  workspaceRootUri: vscodeType.Uri,
+): Promise<IgnoreMatcher | undefined> {
+  const key = workspaceRootUri.toString();
+  const gitignoreUri = vscode.Uri.joinPath(workspaceRootUri, ".gitignore");
+  let mtime = -1;
+
+  try {
+    mtime = (await vscode.workspace.fs.stat(gitignoreUri)).mtime;
+  } catch {
+    // No .gitignore; the cache entry still avoids a stat on every call.
+  }
+
+  const cached = IGNORE_CACHE.get(key);
+
+  if (cached != null && cached.mtime === mtime) {
+    return cached.matcher;
+  }
+
+  let matcher: IgnoreMatcher | undefined;
+
+  if (mtime >= 0) {
+    try {
+      const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(gitignoreUri));
+      const trimmed = text.trim();
+
+      if (trimmed.length > 0) {
+        matcher = ignore().add(trimmed);
+      }
+    } catch {
+      matcher = undefined;
+    }
+  }
+
+  IGNORE_CACHE.set(key, { mtime, matcher });
+
+  return matcher;
+}
+
+function isIgnored(matcher: IgnoreMatcher | undefined, path: string, directory: boolean): boolean {
+  if (matcher == null || path.length === 0 || path === ".") {
+    return false;
+  }
+
+  try {
+    return matcher.ignores(directory ? `${path}/` : path);
+  } catch {
+    return false;
+  }
+}
+
 type SearchMatch = {
   path: string;
   line: number;
@@ -510,6 +634,8 @@ async function searchWorkspace(
   query: string,
   isRegex: boolean,
   maxResults: number,
+  includeIgnored: boolean,
+  ignoreMatcher: IgnoreMatcher | undefined,
 ): Promise<{
   matches: SearchMatch[];
   pathMatches: string[];
@@ -544,13 +670,22 @@ async function searchWorkspace(
     for (const [name, type] of entries) {
       const childPath = current.path === "." ? name : `${current.path}/${name}`;
       const childUri = vscode.Uri.joinPath(current.uri, name);
+      const directory = isDirectoryType(type);
 
-      if (isDirectoryType(type)) {
-        if (SEARCH_SKIP_DIRECTORIES.has(name.toLowerCase())) {
-          continue;
-        }
+      if (
+        directory &&
+        ((!includeIgnored && SEARCH_SKIP_DIRECTORIES.has(name.toLowerCase())) ||
+          (!includeIgnored && isIgnored(ignoreMatcher, childPath, true)))
+      ) {
+        continue;
+      }
 
+      if (directory) {
         queue.push({ uri: childUri, path: childPath });
+        continue;
+      }
+
+      if (!includeIgnored && isIgnored(ignoreMatcher, childPath, false)) {
         continue;
       }
 
@@ -620,6 +755,7 @@ async function listWorkspaceTree(
   root: { uri: vscodeType.Uri; path: string },
   includeIgnored: boolean,
   maxEntries: number,
+  ignoreMatcher: IgnoreMatcher | undefined,
 ): Promise<{ entries: ListedEntry[]; truncated: boolean }> {
   const entries: ListedEntry[] = [];
   const queue: { uri: vscodeType.Uri; path: string }[] = [root];
@@ -640,6 +776,14 @@ async function listWorkspaceTree(
         current.path === "." || current.path.length === 0 ? name : `${current.path}/${name}`;
       const directory = isDirectoryType(type);
 
+      if (
+        !includeIgnored &&
+        (SEARCH_SKIP_DIRECTORIES.has(name.toLowerCase()) ||
+          isIgnored(ignoreMatcher, childPath, directory))
+      ) {
+        continue;
+      }
+
       entries.push({
         path: childPath,
         type: directory ? "directory" : "file",
@@ -650,7 +794,7 @@ async function listWorkspaceTree(
         break;
       }
 
-      if (directory && (includeIgnored || !SEARCH_SKIP_DIRECTORIES.has(name.toLowerCase()))) {
+      if (directory) {
         queue.push({ uri: vscode.Uri.joinPath(current.uri, name), path: childPath });
       }
     }
@@ -661,83 +805,228 @@ async function listWorkspaceTree(
   return { entries, truncated };
 }
 
-export async function executeWorkspaceTool(
-  vscode: typeof vscodeType,
-  workspaceRootUri: vscodeType.Uri,
-  settings: AiChatSettings,
-  toolCall: OpenAiToolCall,
-): Promise<ToolResult> {
-  try {
-    const args = JSON.parse(toolCall.function.arguments || "{}") as Record<string, unknown>;
+export type StringEditResult = {
+  text: string;
+  replacements: number;
+  fuzzy: boolean;
+};
 
-    switch (toolCall.function.name) {
-      case "read_file": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
-        const content = await readTextFile(vscode, target.uri, target.path);
+/**
+ * Apply an exact replace, or a fuzzy diff-match-patch replace when the exact
+ * old text is not present. Exported for tests.
+ */
+export function applyStringEdit(
+  source: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+): StringEditResult {
+  if (oldString.length === 0) {
+    throw new Error("oldString must not be empty.");
+  }
 
-        return {
-          content: JSON.stringify({ path: target.path, content }),
-          ok: true,
-          summary: `Read ${target.path} (${content.length.toLocaleString()} chars)`,
-        };
+  if (oldString === newString) {
+    throw new Error("oldString and newString are identical.");
+  }
+
+  if (source.includes(oldString)) {
+    const replacements = replaceAll ? source.split(oldString).length - 1 : 1;
+    const text = replaceAll
+      ? source.split(oldString).join(newString)
+      : source.slice(0, source.indexOf(oldString)) +
+        newString +
+        source.slice(source.indexOf(oldString) + oldString.length);
+
+    return { text, replacements, fuzzy: false };
+  }
+
+  if (replaceAll) {
+    throw new Error("replaceAll requires an exact match, but oldString was not found.");
+  }
+
+  /*
+   * Fuzzy fallback: compare whole lines with indentation and repeated spaces
+   * collapsed. This handles the common "the model reproduced the line with
+   * slightly different whitespace" case without the corruption risk of a
+   * character-level patch applied at the wrong offset.
+   */
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const sourceLines = source.split(/\r?\n/);
+  const oldLines = oldString.split(/\r?\n/);
+  const normalizedOld = oldLines.map(normalizeLineForFuzzyMatch);
+
+  for (let index = 0; index + oldLines.length <= sourceLines.length; index += 1) {
+    let matches = true;
+
+    for (let offset = 0; offset < oldLines.length; offset += 1) {
+      if (normalizeLineForFuzzyMatch(sourceLines[index + offset]) !== normalizedOld[offset]) {
+        matches = false;
+        break;
       }
+    }
 
-      case "read_files": {
-        const requested = stringArrayArgument(args, "paths");
+    if (!matches) {
+      continue;
+    }
 
-        if (requested.length === 0) {
+    const replacementLines = newString.split(/\r?\n/);
+    const text = [
+      ...sourceLines.slice(0, index),
+      ...replacementLines,
+      ...sourceLines.slice(index + oldLines.length),
+    ].join(eol);
+
+    return { text, replacements: 1, fuzzy: true };
+  }
+
+  throw new Error(
+    "Could not find oldString in the file. Read the file again and pass the exact text " +
+      "(including indentation); fuzzy matching only ignores whitespace differences.",
+  );
+}
+
+function normalizeLineForFuzzyMatch(line: string): string {
+  return line.trim().replace(/\s+/g, " ");
+}
+
+export type WorkspaceToolContext = {
+  vscode: typeof vscodeType;
+  workspaceRootUri: vscodeType.Uri;
+  settings: AiChatSettings;
+};
+
+/**
+ * Build the tool set for one request. The execute closures capture the
+ * workspace root and settings, so the tools never need a global vscode import.
+ */
+export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
+  const { vscode, workspaceRootUri, settings } = context;
+
+  return [
+    readFileDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
+        const content = await readTextFile(vscode, target.uri, target.path);
+        const selected = selectLines(content, args.startLine, args.endLine);
+        const clipped = clipTextToTokens(selected.content, READ_FILE_MAX_TOKENS);
+
+        return success(
+          `Read ${target.path} (lines ${selected.startLine}-${selected.endLine} of ${selected.totalLines})` +
+            (clipped.truncated ? ", truncated" : ""),
+          {
+            path: target.path,
+            content: clipped.text,
+            startLine: selected.startLine,
+            endLine: selected.endLine,
+            totalLines: selected.totalLines,
+            truncated: clipped.truncated,
+            tokens: clipped.tokens,
+          },
+        );
+      } catch (error) {
+        return failure(error);
+      }
+    }),
+
+    readFilesDef.server(async (args) => {
+      try {
+        if (args.paths.length === 0) {
           throw new Error("paths must contain at least one file path.");
         }
 
-        const paths = requested.slice(0, READ_FILES_MAX_PATHS);
-        const skipped = requested.slice(READ_FILES_MAX_PATHS);
-        const files: { path: string; content: string }[] = [];
+        const requested = args.paths.slice(0, READ_FILES_MAX_PATHS);
+        const skipped = args.paths.slice(READ_FILES_MAX_PATHS);
+        const limit = pLimit(4);
+        const results = await Promise.all(
+          requested.map((rawPath) =>
+            limit(async () => {
+              try {
+                const target = workspaceToolUri(vscode, workspaceRootUri, rawPath);
+                const content = await readTextFile(vscode, target.uri, target.path);
+                const selected = selectLines(content, args.startLine, args.endLine);
+                const clipped = clipTextToTokens(selected.content, READ_FILE_MAX_TOKENS);
+
+                return {
+                  ok: true as const,
+                  file: {
+                    path: target.path,
+                    content: clipped.text,
+                    startLine: selected.startLine,
+                    endLine: selected.endLine,
+                    totalLines: selected.totalLines,
+                    truncated: clipped.truncated,
+                    tokens: clipped.tokens,
+                  },
+                };
+              } catch (error) {
+                return {
+                  ok: false as const,
+                  error: { path: rawPath, error: errorText(error) },
+                };
+              }
+            }),
+          ),
+        );
+
+        const files: {
+          path: string;
+          content: string;
+          startLine: number;
+          endLine: number;
+          totalLines: number;
+          truncated: boolean;
+          tokens: number;
+        }[] = [];
         const errors: { path: string; error: string }[] = [];
-        let remaining = READ_FILES_TOTAL_CHARACTERS;
+        const overBudget: string[] = [];
+        let remaining = READ_FILES_TOTAL_TOKENS;
 
-        for (const rawPath of paths) {
-          try {
-            const target = workspaceToolUri(vscode, workspaceRootUri, rawPath);
-            const content = await readTextFile(vscode, target.uri, target.path);
-
-            if (content.length > remaining) {
-              throw new Error(
-                `Skipped: batch read limit of ${READ_FILES_TOTAL_CHARACTERS.toLocaleString()} characters reached.`,
-              );
-            }
-
-            remaining -= content.length;
-            files.push({ path: target.path, content });
-          } catch (error) {
-            errors.push({
-              path: rawPath,
-              error: error instanceof Error ? error.message : String(error),
-            });
+        for (const result of results) {
+          if (!result.ok) {
+            errors.push(result.error);
+            continue;
           }
+
+          if (result.file.tokens > remaining) {
+            overBudget.push(result.file.path);
+            continue;
+          }
+
+          remaining -= result.file.tokens;
+          files.push(result.file);
         }
 
-        return {
-          content: JSON.stringify({
+        const payload = success(
+          files.length > 0
+            ? `Read ${files.length} file${files.length === 1 ? "" : "s"}` +
+                (errors.length > 0
+                  ? ` (${errors.length} error${errors.length === 1 ? "" : "s"})`
+                  : "") +
+                (overBudget.length > 0 ? ` (${overBudget.length} over budget)` : "")
+            : `No files read (${errors.length} error${errors.length === 1 ? "" : "s"})`,
+          {
             files,
             errors,
             ...(skipped.length > 0 ? { skipped } : {}),
-          }),
-          ok: files.length > 0,
-          summary:
-            files.length > 0
-              ? `Read ${files.length} file${files.length === 1 ? "" : "s"}${
-                  errors.length > 0
-                    ? ` (${errors.length} error${errors.length === 1 ? "" : "s"})`
-                    : ""
-                }`
-              : `No files read (${errors.length} error${errors.length === 1 ? "" : "s"})`,
-        };
-      }
+            ...(overBudget.length > 0 ? { overBudget } : {}),
+          },
+        );
 
-      case "write_file": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
-        const content = stringArgument(args, "content");
-        const bytes = new TextEncoder().encode(content);
+        if (files.length === 0) {
+          payload.ok = false;
+          payload.error = "No files could be read.";
+        }
+
+        return payload;
+      } catch (error) {
+        return failure(error);
+      }
+    }),
+
+    writeFileDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
+        const bytes = new TextEncoder().encode(args.content);
 
         if (bytes.byteLength > MAX_TOOL_FILE_BYTES) {
           throw new Error(
@@ -759,76 +1048,175 @@ export async function executeWorkspaceTool(
         await ensureWorkspaceDirectory(vscode, workspaceRootUri, parentSegments(target.segments));
         await vscode.workspace.fs.writeFile(target.uri, bytes);
 
-        return {
-          content: JSON.stringify({
-            success: true,
-            path: target.path,
-            bytesWritten: bytes.byteLength,
-          }),
-          ok: true,
-          summary: `Wrote ${target.path} (${bytes.byteLength} bytes)`,
-        };
+        return success(`Wrote ${target.path} (${bytes.byteLength} bytes)`, {
+          path: target.path,
+          bytesWritten: bytes.byteLength,
+        });
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "list_directory": {
-        const rawPath = optionalStringArgument(args, "path");
+    editFileDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
+        const original = await readTextFile(vscode, target.uri, target.path);
+        const edit = applyStringEdit(
+          original,
+          args.oldString,
+          args.newString,
+          args.replaceAll ?? false,
+        );
+        const bytes = new TextEncoder().encode(edit.text);
+
+        if (bytes.byteLength > MAX_TOOL_FILE_BYTES) {
+          throw new Error(
+            `Edited content is too large to write (${bytes.byteLength} bytes; limit ${MAX_TOOL_FILE_BYTES}).`,
+          );
+        }
+
+        const confirmed = await confirmMutation(
+          vscode,
+          settings,
+          `Dataverse AI wants to edit \`${target.path}\` (${edit.replacements} replacement${
+            edit.replacements === 1 ? "" : "s"
+          }${edit.fuzzy ? ", fuzzy match" : ""}).`,
+          "Edit",
+        );
+
+        if (!confirmed) {
+          return decline(`The user declined editing ${target.path}.`);
+        }
+
+        await vscode.workspace.fs.writeFile(target.uri, bytes);
+
+        return success(
+          `Edited ${target.path} (${edit.replacements} replacement${
+            edit.replacements === 1 ? "" : "s"
+          }${edit.fuzzy ? ", fuzzy match" : ""})`,
+          {
+            path: target.path,
+            replacements: edit.replacements,
+            fuzzy: edit.fuzzy,
+            bytesWritten: bytes.byteLength,
+          },
+        );
+      } catch (error) {
+        return failure(error);
+      }
+    }),
+
+    applyPatchDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
+        const original = await readTextFile(vscode, target.uri, target.path);
+        const patched = applyPatch(original, args.patch, { fuzzFactor: 2 });
+
+        if (patched === false) {
+          throw new Error(
+            "The patch did not apply cleanly. Read the file again and produce a patch whose " +
+              "context lines match the current file.",
+          );
+        }
+
+        const bytes = new TextEncoder().encode(patched);
+        const confirmed = await confirmMutation(
+          vscode,
+          settings,
+          `Dataverse AI wants to apply a patch to \`${target.path}\` (${bytes.byteLength} bytes).`,
+          "Apply patch",
+        );
+
+        if (!confirmed) {
+          return decline(`The user declined applying a patch to ${target.path}.`);
+        }
+
+        await vscode.workspace.fs.writeFile(target.uri, bytes);
+
+        return success(`Patched ${target.path} (${bytes.byteLength} bytes)`, {
+          path: target.path,
+          bytesWritten: bytes.byteLength,
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    }),
+
+    listDirectoryDef.server(async (args) => {
+      try {
+        const rawPath = args.path;
         const target = workspaceToolUri(
           vscode,
           workspaceRootUri,
           rawPath == null || rawPath.trim().length === 0 ? "." : rawPath,
         );
-        const recursive = booleanArgument(args, "recursive", false);
+        const recursive = args.recursive ?? false;
+        const includeIgnored = args.includeIgnored ?? false;
+        const matcher = includeIgnored
+          ? undefined
+          : await loadWorkspaceIgnore(vscode, workspaceRootUri);
 
         if (!recursive) {
           const entries = await vscode.workspace.fs.readDirectory(target.uri);
+          const visible = entries
+            .map(([name, type]) => {
+              const childPath = target.path === "." ? name : `${target.path}/${name}`;
+              const directory = isDirectoryType(type);
 
-          return {
-            content: JSON.stringify({
+              return { name, type: directory ? "directory" : "file", path: childPath, directory };
+            })
+            .filter((entry) => includeIgnored || !isIgnored(matcher, entry.path, entry.directory))
+            .map(({ name, type }) => ({ name, type }))
+            .sort((left, right) => left.name.localeCompare(right.name));
+          const trimmed = trimItemsByTokens(visible, LIST_MAX_TOKENS);
+
+          return success(
+            `Listed ${target.path} (${trimmed.items.length} entries${trimmed.truncated ? ", truncated" : ""})`,
+            {
               path: target.path,
-              entries: entries.map(([name, type]) => ({
-                name,
-                type: isDirectoryType(type) ? "directory" : "file",
-              })),
-            }),
-            ok: true,
-            summary: `Listed ${target.path} (${entries.length} entries)`,
-          };
+              entries: trimmed.items,
+              truncated: trimmed.truncated,
+            },
+          );
         }
 
-        const includeIgnored = booleanArgument(args, "includeIgnored", false);
-        const requested = Math.round(numberArgument(args, "maxEntries", LIST_DEFAULT_MAX_ENTRIES));
+        const requested = Math.round(args.maxEntries ?? LIST_DEFAULT_MAX_ENTRIES);
         const maxEntries = Math.min(LIST_HARD_MAX_ENTRIES, Math.max(1, requested));
-        const listed = await listWorkspaceTree(vscode, target, includeIgnored, maxEntries);
+        const listed = await listWorkspaceTree(vscode, target, includeIgnored, maxEntries, matcher);
+        const trimmed = trimItemsByTokens(listed.entries, LIST_MAX_TOKENS);
 
-        return {
-          content: JSON.stringify({
+        return success(
+          `Listed ${target.path} (${trimmed.items.length} entries, recursive${
+            listed.truncated || trimmed.truncated ? ", truncated" : ""
+          })`,
+          {
             path: target.path,
             recursive: true,
-            entries: listed.entries,
-            truncated: listed.truncated,
-          }),
-          ok: true,
-          summary: `Listed ${target.path} (${listed.entries.length} entries, recursive${
-            listed.truncated ? ", truncated" : ""
-          })`,
-        };
+            entries: trimmed.items,
+            truncated: listed.truncated || trimmed.truncated,
+          },
+        );
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "create_directory": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
+    createDirectoryDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
 
         await ensureWorkspaceDirectory(vscode, workspaceRootUri, target.segments);
 
-        return {
-          content: JSON.stringify({ success: true, path: target.path }),
-          ok: true,
-          summary: `Created ${target.path}`,
-        };
+        return success(`Created ${target.path}`, { path: target.path });
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "delete_file": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
-        const recursive = booleanArgument(args, "recursive", false);
+    deleteFileDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
+        const recursive = args.recursive ?? false;
 
         if (target.segments.length === 0) {
           throw new Error("Refusing to delete the workspace root.");
@@ -847,16 +1235,19 @@ export async function executeWorkspaceTool(
 
         await vscode.workspace.fs.delete(target.uri, { recursive, useTrash: false });
 
-        return {
-          content: JSON.stringify({ success: true, path: target.path, recursive }),
-          ok: true,
-          summary: `Deleted ${target.path}`,
-        };
+        return success(`Deleted ${target.path}${recursive ? " (recursive)" : ""}`, {
+          path: target.path,
+          recursive,
+        });
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "move_file": {
-        const from = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "from"));
-        const to = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "to"));
+    moveFileDef.server(async (args) => {
+      try {
+        const from = workspaceToolUri(vscode, workspaceRootUri, args.from);
+        const to = workspaceToolUri(vscode, workspaceRootUri, args.to);
 
         if (from.segments.length === 0 || to.segments.length === 0) {
           throw new Error("Refusing to move the workspace root.");
@@ -876,57 +1267,61 @@ export async function executeWorkspaceTool(
         await ensureWorkspaceDirectory(vscode, workspaceRootUri, parentSegments(to.segments));
         await vscode.workspace.fs.rename(from.uri, to.uri, { overwrite: false });
 
-        return {
-          content: JSON.stringify({ success: true, from: from.path, to: to.path }),
-          ok: true,
-          summary: `Moved ${from.path} → ${to.path}`,
-        };
+        return success(`Moved ${from.path} → ${to.path}`, { from: from.path, to: to.path });
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "get_file_info": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
+    getFileInfoDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
         const stat = await vscode.workspace.fs.stat(target.uri);
         const type = isDirectoryType(stat.type) ? "directory" : "file";
 
-        return {
-          content: JSON.stringify({
-            path: target.path,
-            type,
-            size: stat.size,
-            mtime: stat.mtime,
-          }),
-          ok: true,
-          summary: `${target.path}: ${type}, ${stat.size.toLocaleString()} bytes`,
-        };
+        return success(`${target.path}: ${type}, ${stat.size.toLocaleString()} bytes`, {
+          path: target.path,
+          type,
+          size: stat.size,
+          mtime: stat.mtime,
+        });
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "find_files": {
-        const pattern = stringArgument(args, "pattern").trim();
+    findFilesDef.server(async (args) => {
+      try {
+        const pattern = args.pattern.trim();
 
         if (pattern.length === 0) {
           throw new Error("Find pattern must not be empty.");
         }
 
-        const rawPath = optionalStringArgument(args, "path");
+        const rawPath = args.path;
         const root = workspaceToolUri(
           vscode,
           workspaceRootUri,
           rawPath == null || rawPath.trim().length === 0 ? "." : rawPath,
         );
-        const includeIgnored = booleanArgument(args, "includeIgnored", false);
-        const requested = Math.round(numberArgument(args, "maxResults", 100));
+        const includeIgnored = args.includeIgnored ?? false;
+        const requested = Math.round(args.maxResults ?? 100);
         const maxResults = Math.min(FIND_MAX_RESULTS, Math.max(1, requested));
+        const matcher = includeIgnored
+          ? undefined
+          : await loadWorkspaceIgnore(vscode, workspaceRootUri);
         const scanned = await listWorkspaceTree(
           vscode,
           root,
           includeIgnored,
           LIST_HARD_MAX_ENTRIES,
+          matcher,
         );
-        const matcher = isGlobPattern(pattern) ? globToRegExp(pattern) : undefined;
+        const patternMatcher = isGlobPattern(pattern) ? globToRegExp(pattern) : undefined;
         const matches: ListedEntry[] = [];
 
         for (const entry of scanned.entries) {
-          if (!matchesFindPattern(matcher, pattern, entry.path)) {
+          if (!matchesFindPattern(patternMatcher, pattern, entry.path)) {
             continue;
           }
 
@@ -937,73 +1332,83 @@ export async function executeWorkspaceTool(
           }
         }
 
-        return {
-          content: JSON.stringify({
+        const trimmed = trimItemsByTokens(matches, FIND_MAX_TOKENS);
+
+        return success(
+          trimmed.items.length === 0
+            ? `No files matching “${pattern}”`
+            : `${trimmed.items.length} file${trimmed.items.length === 1 ? "" : "s"} matching “${pattern}”`,
+          {
             pattern,
             path: root.path,
-            matches,
-            truncated: scanned.truncated || matches.length >= maxResults,
-          }),
-          ok: true,
-          summary:
-            matches.length === 0
-              ? `No files matching “${pattern}”`
-              : `${matches.length} file${matches.length === 1 ? "" : "s"} matching “${pattern}”`,
-        };
+            matches: trimmed.items,
+            truncated: scanned.truncated || matches.length >= maxResults || trimmed.truncated,
+          },
+        );
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "search_files": {
-        const query = stringArgument(args, "query");
+    searchFilesDef.server(async (args) => {
+      try {
+        const query = args.query;
 
         if (query.length === 0) {
           throw new Error("Search query must not be empty.");
         }
 
-        const rawPath = optionalStringArgument(args, "path");
+        const rawPath = args.path;
         const root = workspaceToolUri(
           vscode,
           workspaceRootUri,
           rawPath == null || rawPath.trim().length === 0 ? "." : rawPath,
         );
-        const isRegex = booleanArgument(args, "isRegex", false);
-        const requested = Math.round(numberArgument(args, "maxResults", 100));
+        const isRegex = args.isRegex ?? false;
+        const includeIgnored = args.includeIgnored ?? false;
+        const requested = Math.round(args.maxResults ?? 100);
         const maxResults = Math.min(SEARCH_MAX_RESULTS, Math.max(1, requested));
-        const result = await searchWorkspace(vscode, root, query, isRegex, maxResults);
+        const matcher = includeIgnored
+          ? undefined
+          : await loadWorkspaceIgnore(vscode, workspaceRootUri);
+        const result = await searchWorkspace(
+          vscode,
+          root,
+          query,
+          isRegex,
+          maxResults,
+          includeIgnored,
+          matcher,
+        );
+        const trimmed = trimItemsByTokens(result.matches, SEARCH_MAX_TOKENS);
 
-        return {
-          content: JSON.stringify({
+        return success(
+          trimmed.items.length === 0 && result.pathMatches.length === 0
+            ? `No matches for “${query}”`
+            : `${trimmed.items.length} content match${
+                trimmed.items.length === 1 ? "" : "es"
+              }, ${result.pathMatches.length} path match${
+                result.pathMatches.length === 1 ? "" : "es"
+              } for “${query}”`,
+          {
             query,
             path: root.path,
-            matches: result.matches,
+            matches: trimmed.items,
             pathMatches: result.pathMatches,
-            truncated: result.truncated,
+            truncated: result.truncated || trimmed.truncated,
             filesScanned: result.files,
-          }),
-          ok: true,
-          summary:
-            result.matches.length === 0 && result.pathMatches.length === 0
-              ? `No matches for “${query}”`
-              : `${result.matches.length} content match${
-                  result.matches.length === 1 ? "" : "es"
-                }, ${result.pathMatches.length} path match${
-                  result.pathMatches.length === 1 ? "" : "es"
-                } for “${query}”`,
-        };
+          },
+        );
+      } catch (error) {
+        return failure(error);
       }
+    }),
 
-      case "open_file": {
-        const target = workspaceToolUri(vscode, workspaceRootUri, stringArgument(args, "path"));
-        const lineArgument = args.line;
-
-        if (
-          lineArgument != null &&
-          (typeof lineArgument !== "number" || !Number.isFinite(lineArgument))
-        ) {
-          throw new Error("Invalid number argument: line");
-        }
-
+    openFileDef.server(async (args) => {
+      try {
+        const target = workspaceToolUri(vscode, workspaceRootUri, args.path);
         const document = await vscode.workspace.openTextDocument(target.uri);
-        const line = typeof lineArgument === "number" ? Math.max(1, Math.round(lineArgument)) : 1;
+        const line = args.line ?? 1;
         const position = new vscode.Position(Math.min(line - 1, document.lineCount - 1), 0);
 
         await vscode.window.showTextDocument(document, {
@@ -1011,21 +1416,13 @@ export async function executeWorkspaceTool(
           selection: new vscode.Range(position, position),
         });
 
-        return {
-          content: JSON.stringify({ success: true, path: target.path, line }),
-          ok: true,
-          summary: `Opened ${target.path}${typeof lineArgument === "number" ? ` at line ${line}` : ""}`,
-        };
+        return success(`Opened ${target.path}${args.line != null ? ` at line ${line}` : ""}`, {
+          path: target.path,
+          line,
+        });
+      } catch (error) {
+        return failure(error);
       }
-
-      default:
-        return {
-          content: JSON.stringify({ error: `Unsupported tool: ${toolCall.function.name}` }),
-          ok: false,
-          summary: `Unsupported tool: ${toolCall.function.name}`,
-        };
-    }
-  } catch (error) {
-    return failure(error);
-  }
+    }),
+  ];
 }

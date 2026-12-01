@@ -370,7 +370,7 @@ The active `node-runtime` extension runs directly against the workspace:
   shims cover tools that probe those builtins.
 - `dataverseIde.nodeRuntime.fsCache` selects the sync-fs strategy: `lazy`
   (default, per-path hydration) or `eager` (preload workspace files, skipping
-  `node_modules`/`.git`/`dist`/`.ide-build`, capped at 5000 paths / 64 MB).
+  `node_modules`/`.git`/`_git`/`dist`/`.ide-build`, capped at 5000 paths / 64 MB).
   The shell exposes the same choice as `node --eager` / `node --lazy`.
 - `writeFileSync` and friends are recorded in an overlay and flushed to the
   workspace after the run. Async `fs/promises` writes go straight through.

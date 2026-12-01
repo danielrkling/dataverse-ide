@@ -1,13 +1,14 @@
 /*
  * Sanity checks for the AI chat client's endpoint handling.
  *
- * Run: node --experimental-strip-types tests/aiChatClient.sanity.mts
+ * Run: npx tsx tests/aiChatClient.sanity.mts
  */
 import { strict as assert } from "node:assert";
 
 import {
   chatCompletionsUrl,
   createChatCompletion,
+  createProxyFetch,
   isAzureEndpoint,
   isLocalEndpoint,
   streamChatCompletion,
@@ -190,6 +191,54 @@ try {
   });
 
   assert.deepEqual(deltas, ["streamed"]);
+
+  let proxyEnvelope:
+    | {
+        url: string;
+        body: string;
+      }
+    | undefined;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    proxyEnvelope = JSON.parse(String(init?.body)) as { url: string; body: string };
+
+    return new Response(
+      JSON.stringify({
+        status: 200,
+        body: completionPayload,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const proxyFetch = createProxyFetch("https://proxy.example/flow");
+  const proxyResponse = await proxyFetch("https://api.example/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "test-model",
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: [{ role: "user", content: "hello" }],
+    }),
+  });
+
+  assert.equal(proxyEnvelope?.url, "https://api.example/v1/chat/completions");
+
+  const forwarded = JSON.parse(proxyEnvelope?.body ?? "{}") as {
+    stream?: boolean;
+    stream_options?: unknown;
+  };
+
+  assert.equal(forwarded.stream, false);
+  assert.equal(forwarded.stream_options, undefined);
+  assert.ok(proxyResponse.headers.get("content-type")?.includes("text/event-stream"));
+
+  const sse = await proxyResponse.text();
+
+  assert.ok(sse.includes('"content":"ok"'));
+  assert.ok(sse.includes('"tool_calls"'));
+  assert.ok(sse.includes("[DONE]"));
 } finally {
   globalThis.fetch = originalFetch;
 }

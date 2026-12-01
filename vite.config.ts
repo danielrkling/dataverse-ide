@@ -615,8 +615,17 @@ export default defineConfig({
       "@babel/core",
       "@babel/preset-typescript",
       "@solidjs/babel-plugin",
+      "@tanstack/ai",
+      "@tanstack/ai-compaction",
+      "@tanstack/ai-openai",
+      "@tanstack/highlight",
+      "@tanstack/markdown",
       "babel-preset-solid",
+      "diff",
+      "ignore",
+      "p-limit",
       "picomatch",
+      "tokenx",
     ],
     // brotli-wasm's wasm URL reference breaks the dev pre-bundler's
     // import.meta.resolve; excluded so vite serves/patches it directly

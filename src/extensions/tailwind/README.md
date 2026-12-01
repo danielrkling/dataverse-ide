@@ -73,7 +73,7 @@ The command exits non-zero when compilation fails.
 
 `files` uses the same glob syntax as the other extensions (for example
 `src/**/*.{html,ts,tsx}`, `*.html`, or `app/**/*.php`). Directories such as
-`node_modules`, `.git`, `.ide-build`, `dist` and `out` are skipped unless a
+`node_modules`, `.git`, `_git`, `.ide-build`, `dist` and `out` are skipped unless a
 pattern explicitly starts inside one of them (for example `dist/**/*`). A bare
 directory entry such as `src` is treated as `src/**/*`.
 

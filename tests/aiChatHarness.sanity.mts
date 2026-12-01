@@ -1,11 +1,17 @@
 /*
  * Sanity checks for the AI chat agent loop.
  *
- * Run: node --experimental-strip-types tests/aiChatHarness.sanity.mts
+ * Run: npx tsx tests/aiChatHarness.sanity.mts
  */
 import { strict as assert } from "node:assert";
 
-import { runAgent, type AgentEvent } from "../src/extensions/ai-chat/harness.ts";
+import type { StreamChunk } from "@tanstack/ai";
+
+import {
+  runAgent,
+  type AgentChatOptions,
+  type AgentEvent,
+} from "../src/extensions/ai-chat/harness.ts";
 import {
   globToRegExp,
   isGlobPattern,
@@ -28,30 +34,37 @@ assert.ok(!matchesFindPattern(globToRegExp("**/*.css"), "**/*.css", "src/App.tsx
 assert.ok(isGlobPattern("**/*.tsx"));
 assert.ok(!isGlobPattern("App.tsx"));
 
-const tools = [
-  {
-    type: "function" as const,
-    function: {
-      name: "read_file",
-      description: "Read a file",
-      parameters: {
-        type: "object",
-        properties: { path: { type: "string" } },
-        required: ["path"],
-      },
-    },
-  },
-];
-
-type RecordedRequest = {
-  model?: string;
-  messages?: { role: string; content?: string; tool_call_id?: string }[];
-  tools?: unknown[];
-};
-
-const requests: RecordedRequest[] = [];
 const events: AgentEvent[] = [];
-const executed: string[] = [];
+let captured: AgentChatOptions | undefined;
+
+const chunks: StreamChunk[] = [
+  { type: "RUN_STARTED", threadId: "session-1", runId: "run-1" },
+  { type: "TEXT_MESSAGE_START", messageId: "msg-1", role: "assistant" },
+  { type: "TEXT_MESSAGE_CONTENT", messageId: "msg-1", delta: "Checking the file." },
+  { type: "TOOL_CALL_START", toolCallId: "call-1", toolCallName: "read_file" },
+  { type: "TOOL_CALL_ARGS", toolCallId: "call-1", delta: '{"path":"src/index.ts"}' },
+  { type: "TOOL_CALL_END", toolCallId: "call-1", args: '{"path":"src/index.ts"}' },
+  {
+    type: "TOOL_CALL_RESULT",
+    messageId: "msg-2",
+    toolCallId: "call-1",
+    content: JSON.stringify({
+      ok: true,
+      summary: "Read src/index.ts",
+      path: "src/index.ts",
+      content: "export {};",
+    }),
+  },
+  { type: "TEXT_MESSAGE_START", messageId: "msg-3", role: "assistant" },
+  { type: "TEXT_MESSAGE_CONTENT", messageId: "msg-3", delta: "The file is fine." },
+  {
+    type: "RUN_FINISHED",
+    threadId: "session-1",
+    runId: "run-1",
+    finishReason: "stop",
+    usage: { promptTokens: 3, completionTokens: 2, totalTokens: 5 },
+  },
+] as unknown as StreamChunk[];
 
 const result = await runAgent({
   settings: {
@@ -61,68 +74,137 @@ const result = await runAgent({
     model: "test-model",
     systemPrompt: "You are a test agent.",
     maxTokens: 128,
+    maxContextTokens: 32000,
+    maxRunTokens: 300000,
+    dailyTokenBudget: 5000000,
+    tokensPerMinute: 500000,
+    requestsPerMinute: 120,
     temperature: 0,
     enableWorkspaceTools: true,
     maxAgentSteps: 5,
   },
   apiKey: "test-key",
+  sessionId: "session-1",
   turns: [],
   prompt: "Check src/index.ts",
-  tools,
-  toolPrompt: "Use tools.",
+  tools: [{ name: "read_file", description: "Read a file" } as never],
   signal: new AbortController().signal,
-  executeTool: async (call) => {
-    executed.push(call.function.name);
-
-    return {
-      content: JSON.stringify({ path: "src/index.ts", content: "export {};" }),
-      ok: true,
-      summary: "Read src/index.ts",
-    };
-  },
   onEvent: (event) => events.push(event),
-  streamCompletion: async () => {
-    throw new Error("streaming path should not be used while tools are enabled");
-  },
-  runCompletion: async (options) => {
-    requests.push(options as unknown as RecordedRequest);
+  runChat: (options) => {
+    captured = options;
 
-    if (requests.length === 1) {
-      return {
-        role: "assistant",
-        content: null,
-        tool_calls: [
-          {
-            id: "call-1",
-            type: "function",
-            function: {
-              name: "read_file",
-              arguments: JSON.stringify({ path: "src/index.ts" }),
-            },
-          },
-        ],
-      };
-    }
-
-    return { role: "assistant", content: "The file is fine." };
+    return (async function* () {
+      yield* chunks;
+    })();
   },
 });
 
 assert.equal(result.incomplete, undefined);
-assert.deepEqual(executed, ["read_file"]);
-assert.equal(requests.length, 2);
-assert.ok(Array.isArray(requests[0].tools) && requests[0].tools.length > 0);
-assert.ok(
-  requests[1].messages?.some(
-    (message) => message.role === "tool" && message.tool_call_id === "call-1",
-  ),
-  "second request should include the tool result",
-);
+assert.equal(captured?.threadId, "session-1");
+assert.ok(Array.isArray(captured?.tools) && captured.tools.length > 0);
+assert.ok(captured?.systemPrompts?.some((prompt) => prompt.includes("test agent")));
+assert.equal(captured?.toolExecution, "sequential");
+assert.equal(captured?.modelOptions?.temperature, 0);
+assert.equal(captured?.modelOptions?.max_tokens, 128);
 
-assert.ok(events.some((event) => event.type === "tool-start"));
-assert.ok(events.some((event) => event.type === "tool-end" && event.result.ok));
+assert.ok(
+  events.some((event) => event.type === "delta" && event.text.includes("Checking the file.")),
+);
 assert.ok(
   events.some((event) => event.type === "delta" && event.text.includes("The file is fine.")),
 );
+assert.ok(events.some((event) => event.type === "tool-start" && event.call.id === "call-1"));
+assert.ok(
+  events.some(
+    (event) => event.type === "tool-end" && event.call.id === "call-1" && event.result.ok,
+  ),
+);
+
+// Some OpenAI-compatible gateways leave the finish reason stuck at
+// "tool_calls" after the final text. Final text after the last tool result
+// must win over that stale reason.
+const staleFinish = await runAgent({
+  settings: {
+    baseUrl: "https://example.test/v1",
+    apiVersion: "",
+    proxyUrl: "",
+    model: "test-model",
+    systemPrompt: "You are a test agent.",
+    maxTokens: 128,
+    maxContextTokens: 32000,
+    maxRunTokens: 300000,
+    dailyTokenBudget: 5000000,
+    tokensPerMinute: 500000,
+    requestsPerMinute: 120,
+    temperature: 0,
+    enableWorkspaceTools: true,
+    maxAgentSteps: 5,
+  },
+  apiKey: "test-key",
+  sessionId: "session-2",
+  turns: [],
+  prompt: "Check src/index.ts",
+  tools: [{ name: "read_file", description: "Read a file" } as never],
+  signal: new AbortController().signal,
+  onEvent: () => {},
+  runChat: () =>
+    (async function* () {
+      yield { type: "TEXT_MESSAGE_START", messageId: "m", role: "assistant" } as never;
+      yield { type: "TEXT_MESSAGE_CONTENT", messageId: "m", delta: "All done." } as never;
+      yield {
+        type: "RUN_FINISHED",
+        threadId: "session-2",
+        runId: "run-2",
+        finishReason: "tool_calls",
+      } as never;
+    })(),
+});
+
+assert.equal(staleFinish.incomplete, undefined);
+
+// AG-UI 1.0 chunk variants must be treated as text/tool content too.
+const chunkEvents: AgentEvent[] = [];
+const chunkVariant = await runAgent({
+  settings: {
+    baseUrl: "https://example.test/v1",
+    apiVersion: "",
+    proxyUrl: "",
+    model: "test-model",
+    systemPrompt: "You are a test agent.",
+    maxTokens: 128,
+    maxContextTokens: 32000,
+    maxRunTokens: 300000,
+    dailyTokenBudget: 5000000,
+    tokensPerMinute: 500000,
+    requestsPerMinute: 120,
+    temperature: 0,
+    enableWorkspaceTools: true,
+    maxAgentSteps: 5,
+  },
+  apiKey: "test-key",
+  sessionId: "session-3",
+  turns: [],
+  prompt: "Check src/index.ts",
+  tools: [{ name: "read_file", description: "Read a file" } as never],
+  signal: new AbortController().signal,
+  onEvent: (event) => chunkEvents.push(event),
+  runChat: () =>
+    (async function* () {
+      yield { type: "TOOL_CALL_CHUNK", toolCallId: "c1", toolCallName: "read_file" } as never;
+      yield { type: "TOOL_CALL_CHUNK", toolCallId: "c1", delta: '{"path":"a.ts"}' } as never;
+      yield { type: "TOOL_CALL_RESULT", toolCallId: "c1", content: '{"ok":true}' } as never;
+      yield { type: "TEXT_MESSAGE_CHUNK", messageId: "m1", delta: "Variant answer." } as never;
+      yield {
+        type: "RUN_FINISHED",
+        threadId: "session-3",
+        runId: "run-3",
+        finishReason: "stop",
+      } as never;
+    })(),
+});
+
+assert.equal(chunkVariant.incomplete, undefined);
+assert.ok(chunkEvents.some((event) => event.type === "delta" && event.text === "Variant answer."));
+assert.ok(chunkEvents.some((event) => event.type === "tool-end" && event.call.id === "c1"));
 
 console.log("aiChatHarness sanity checks passed.");

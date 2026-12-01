@@ -80,7 +80,7 @@ Paths resolve against the shell's current directory. The command prints the bund
   skipped during expansion. Explicit paths such as `.env` are still included.
 - Files larger than `dataverseIde.flatten.maxFileBytes` are replaced by a note with their
   size. Set it to `0` to embed everything.
-- A glob may start inside a normally excluded folder (`node_modules`, `dist`, `.git`,
+- A glob may start inside a normally excluded folder (`node_modules`, `dist`, `.git`, `_git`,
   `.ide-build`) because traversal begins at the pattern's literal prefix. When it does, the
   default exclusions are disabled below that prefix, so package `dist` type definitions are
   included. Globs rooted elsewhere keep the normal exclusions. Each glob is capped at 10,000
@@ -128,7 +128,7 @@ Generated 2026-11-02T10:14:00.000Z — 3 file(s)
 ## Folder and glob rules
 
 - Folder selections recurse up to **500 files** per folder.
-- `.git`, `node_modules`, `.ide-build` and `dist` are excluded from folder recursion.
+- `.git`, `_git`, `node_modules`, `.ide-build` and `dist` are excluded from folder recursion.
 - Files matching `dataverseIde.flatten.exclude` are dropped from folder and glob expansion.
 - With `dataverseIde.flatten.includeHidden` set to `false`, dotfiles and dot-folders are
   skipped during expansion.
@@ -183,7 +183,7 @@ markdown file, so it diffs and commits like any other.
 | `no readable text files in the selection`        | Everything selected was unreadable. Check permissions and that the paths exist.                                                                                                                   |
 | `set "dataverseIde.flatten.include" …`           | The configured command has no include paths. Add workspace-relative files, folders or globs to the setting.                                                                                       |
 | A file appears as a placeholder                  | Its extension is not in the known text list (for example an image or a binary), it could not be read, or it is larger than `dataverseIde.flatten.maxFileBytes`. Raise the limit or set it to `0`. |
-| Folder output is incomplete                      | Folder selections cap at 500 files and exclude `node_modules`, `dist`, `.git` and `.ide-build`. Check `dataverseIde.flatten.exclude` and `includeHidden`.                                         |
+| Folder output is incomplete                      | Folder selections cap at 500 files and exclude `node_modules`, `dist`, `.git`, `_git` and `.ide-build`. Check `dataverseIde.flatten.exclude` and `includeHidden`.                                 |
 | Glob output is incomplete                        | Globs cap at 10,000 matched files and 20,000 visited folders. Check `dataverseIde.flatten.exclude` and `includeHidden`.                                                                           |
 | Bundle is huge                                   | Lower `dataverseIde.flatten.maxFileBytes`, add `exclude` patterns, or select fewer files; there is no automatic total size cap.                                                                   |
 | Bundle changes on every run                      | Set `dataverseIde.flatten.header` to `false` to drop the generated timestamp.                                                                                                                     |

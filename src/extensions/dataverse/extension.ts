@@ -58,7 +58,7 @@ const DEFAULT_INCLUDE_PATTERN = "**/*";
 const MAX_SCANNED_DIRECTORIES = 20000;
 
 /* VCS/internal folders are never web resources, even for the default pattern. */
-const SKIPPED_DIRECTORY_NAMES = new Set([".git", ".ide-build"]);
+const SKIPPED_DIRECTORY_NAMES = new Set([".git", "_git", ".ide-build"]);
 
 function normalizeGlobPattern(pattern: string): string {
   const normalized = pattern

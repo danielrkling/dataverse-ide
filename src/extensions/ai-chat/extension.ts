@@ -9,12 +9,18 @@ import { CHAT_VIEW_ID, registerChatPanel } from "./chatPanel.js";
 import { openChatEditor, registerChatEditor } from "./chatEditor.js";
 import { createChatCompletion, isLocalEndpoint } from "./client.js";
 import { ChatController } from "./controller.js";
+import { getUsageSnapshot } from "./usage.js";
 import {
   CONFIG_SECTION,
   DEFAULT_BASE_URL,
+  DEFAULT_DAILY_TOKEN_BUDGET,
   DEFAULT_MAX_AGENT_STEPS,
   DEFAULT_MAX_CONTEXT_CHARACTERS,
+  DEFAULT_MAX_CONTEXT_TOKENS,
+  DEFAULT_MAX_RUN_TOKENS,
   DEFAULT_MAX_TOKENS,
+  DEFAULT_REQUESTS_PER_MINUTE,
+  DEFAULT_TOKENS_PER_MINUTE,
   DEFAULT_MODEL,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_TEMPERATURE,
@@ -58,8 +64,8 @@ async function promptForApiKey(context: ExtensionContext): Promise<string | unde
   const value = await context.vscode.window.showInputBox({
     title: "Dataverse AI: API key",
     prompt:
-      "Stored in the browser's encrypted secret storage. Use the key for your " +
-      "OpenAI-compatible endpoint (or leave empty for a local endpoint).",
+      "Stored in the browser's local secret storage (IndexedDB, not encrypted). " +
+      "Use the key for your OpenAI-compatible endpoint (or leave empty for a local endpoint).",
     placeHolder: "sk-...",
     password: true,
     ignoreFocusOut: true,
@@ -261,13 +267,60 @@ export default {
             markdownDescription:
               "Maximum characters of workspace context added to a request. Set to 0 to disable context.",
           },
+          [`${CONFIG_SECTION}.maxContextTokens`]: {
+            type: "number",
+            default: DEFAULT_MAX_CONTEXT_TOKENS,
+            minimum: 4000,
+            maximum: MAX_INPUT_TOKENS,
+            scope: "window",
+            markdownDescription:
+              "Approximate input-token budget for the agent. Older tool results are compacted " +
+              "when a request would exceed this budget. Raise it for models with a large context " +
+              "window; lower it for small local models.",
+          },
+          [`${CONFIG_SECTION}.maxRunTokens`]: {
+            type: "number",
+            default: DEFAULT_MAX_RUN_TOKENS,
+            minimum: 10000,
+            scope: "window",
+            markdownDescription:
+              "Maximum billed tokens for one chat request, summed across every model call " +
+              "and tool step. Prevents a runaway agent loop from consuming the daily budget.",
+          },
+          [`${CONFIG_SECTION}.dailyTokenBudget`]: {
+            type: "number",
+            default: DEFAULT_DAILY_TOKEN_BUDGET,
+            minimum: 10000,
+            scope: "window",
+            markdownDescription:
+              "Approximate daily token budget. The extension stops starting new requests when " +
+              "the provider-reported total for today reaches this value. Resets at local midnight.",
+          },
+          [`${CONFIG_SECTION}.tokensPerMinute`]: {
+            type: "number",
+            default: DEFAULT_TOKENS_PER_MINUTE,
+            minimum: 1000,
+            scope: "window",
+            markdownDescription:
+              "Approximate token rate limit per minute. The extension waits briefly or refuses " +
+              "a call when the rolling one-minute total would exceed this value.",
+          },
+          [`${CONFIG_SECTION}.requestsPerMinute`]: {
+            type: "number",
+            default: DEFAULT_REQUESTS_PER_MINUTE,
+            minimum: 1,
+            scope: "window",
+            markdownDescription:
+              "Approximate model-request limit per minute. One model call is one request; a " +
+              "tool step is an additional request.",
+          },
           [`${CONFIG_SECTION}.enableWorkspaceTools`]: {
             type: "boolean",
             default: true,
             scope: "window",
             markdownDescription:
-              "Let the agent read, search, write, move, and delete workspace files using tools. " +
-              "Uses non-streaming requests while enabled.",
+              "Let the agent read, search, edit, write, move, and delete workspace files using tools. " +
+              "Tool calls stream unless a pass-through proxy is configured.",
           },
           [`${CONFIG_SECTION}.maxAgentSteps`]: {
             type: "number",
@@ -382,6 +435,12 @@ export default {
       const settings = getSettings();
       const key = await context.secrets.get(SECRET_API_KEY);
       const state = controller.getState();
+      const usage = getUsageSnapshot({
+        dailyTokens: settings.dailyTokenBudget,
+        tokensPerMinute: settings.tokensPerMinute,
+        requestsPerMinute: settings.requestsPerMinute,
+        maxRunTokens: settings.maxRunTokens,
+      });
       const lines = [
         `chat surfaces: sidebar + editor`,
         `active session: ${state.session.id} (${state.session.messages.length} messages)`,
@@ -393,6 +452,10 @@ export default {
         `API key: ${key != null && key.trim().length > 0 ? "stored" : "not set"}`,
         `workspace tools: ${settings.enableWorkspaceTools}`,
         `max agent steps: ${settings.maxAgentSteps}`,
+        `tokens today: ${usage.dayTokens.toLocaleString()} / ${settings.dailyTokenBudget.toLocaleString()}`,
+        `tokens last minute: ${usage.minuteTokens.toLocaleString()} / ${settings.tokensPerMinute.toLocaleString()}`,
+        `requests last minute: ${usage.minuteRequests} / ${settings.requestsPerMinute}`,
+        `max run tokens: ${settings.maxRunTokens.toLocaleString()}`,
         `workspace: ${workspaceRootUri.toString()}`,
         `chat storage: dataverse-ide / chats`,
       ];

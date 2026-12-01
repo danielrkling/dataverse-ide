@@ -25,18 +25,21 @@ export function getGitMetadataDirectoryName(): string {
   return gitMetadataDirName
 }
 
-export function configureGitMetadataDirectoryName(name: string | undefined): void {
+export function normalizeGitMetadataDirectoryName(name: string | undefined): string {
   const trimmed = name?.trim()
 
-  gitMetadataDirName =
-    trimmed == null ||
+  return trimmed == null ||
     trimmed.length === 0 ||
     trimmed === '.' ||
     trimmed === '..' ||
     trimmed.includes('/') ||
     trimmed.includes('\\')
-      ? DEFAULT_GIT_METADATA_DIR_NAME
-      : trimmed
+    ? DEFAULT_GIT_METADATA_DIR_NAME
+    : trimmed
+}
+
+export function configureGitMetadataDirectoryName(name: string | undefined): void {
+  gitMetadataDirName = normalizeGitMetadataDirectoryName(name)
 
   GIT_METADATA_DIR = `/${gitMetadataDirName}`
 }

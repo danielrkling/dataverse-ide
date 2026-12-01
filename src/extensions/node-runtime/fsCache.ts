@@ -27,7 +27,8 @@ const FS_CACHE_KEY = "fsCache";
  * package file up front would mostly waste memory. Everything outside these
  * folders is preloaded.
  */
-export const EAGER_FS_EXCLUDE = "{**/node_modules/**,**/.git/**,**/.ide-build/**,**/dist/**}";
+export const EAGER_FS_EXCLUDE =
+  "{**/node_modules/**,**/.git/**,**/_git/**,**/.ide-build/**,**/dist/**}";
 
 export const EAGER_FS_MAX_FILES = 5000;
 export const EAGER_FS_MAX_BYTES = 64 * 1024 * 1024;

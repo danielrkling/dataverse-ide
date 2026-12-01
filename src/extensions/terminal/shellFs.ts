@@ -50,7 +50,7 @@ const FILE = 1;
 
 const SCRATCH_ROOTS = ["/tmp", "/home", "/dev", "/usr", "/bin", "/var"];
 
-const DEFAULT_EXCLUDES = "{**/.git/**,**/node_modules/**,**/.ide-build/**,**/dist/**}";
+const DEFAULT_EXCLUDES = "{**/.git/**,**/_git/**,**/node_modules/**,**/.ide-build/**,**/dist/**}";
 
 const DEFAULT_PATH_LIMIT = 20000;
 

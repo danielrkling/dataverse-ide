@@ -73,7 +73,7 @@ export default {
             enum: [...NODE_FS_CACHE_MODES],
             enumDescriptions: [
               "Hydrate each path on its first synchronous fs access (default).",
-              "Preload workspace files before the run; node_modules, .git, dist and .ide-build are skipped.",
+              "Preload workspace files before the run; node_modules, .git, _git, dist and .ide-build are skipped.",
             ],
             default: DEFAULT_NODE_FS_CACHE,
             scope: "window",
@@ -130,7 +130,7 @@ export default {
         (
           await vscode.workspace.findFiles(
             "{*,src/*,scripts/*}",
-            "{node_modules,.git,.ide-build,dist}/**",
+            "{node_modules,.git,_git,.ide-build,dist}/**",
             500,
           )
         )

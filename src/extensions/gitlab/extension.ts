@@ -4,7 +4,7 @@ import { contributeCommandManifest } from "../api.js";
 
 import { createPanelIcon, PANEL_GLYPHS, registerExtensionPanel } from "../panels.js";
 
-import { cloneRepository } from "../git/service.js";
+import { cloneRepository, normalizeGitMetadataDirectoryName } from "../git/service.js";
 
 import {
   GITLAB_CONFIGURATION_PROPERTIES,
@@ -55,13 +55,19 @@ const COMMAND_SHOW_PIPELINES = "dataverseIde.gitlab.showPipelines";
 const COMMAND_CREATE_ISSUE = "dataverseIde.gitlab.createIssue";
 const COMMAND_CREATE_MR = "dataverseIde.gitlab.createMergeRequest";
 
+function gitMetadataDirectoryName(vscode: typeof vscodeType, rootUri: vscodeType.Uri): string {
+  const config = vscode.workspace.getConfiguration("dataverseIde.git", rootUri);
+
+  return normalizeGitMetadataDirectoryName(config.get<string>("metadataDirectoryName"));
+}
+
 async function readGitRemoteUrl(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
 ): Promise<string | undefined> {
   try {
     const bytes = await vscode.workspace.fs.readFile(
-      vscode.Uri.joinPath(rootUri, ".git", "config"),
+      vscode.Uri.joinPath(rootUri, gitMetadataDirectoryName(vscode, rootUri), "config"),
     );
 
     const text = new TextDecoder().decode(bytes);
@@ -948,7 +954,11 @@ export default {
 
         try {
           const bytes = await vscode.workspace.fs.readFile(
-            vscode.Uri.joinPath(context.workspaceRootUri, ".git", "HEAD"),
+            vscode.Uri.joinPath(
+              context.workspaceRootUri,
+              gitMetadataDirectoryName(vscode, context.workspaceRootUri),
+              "HEAD",
+            ),
           );
 
           const head = new TextDecoder().decode(bytes).trim();

@@ -62,7 +62,14 @@ const MAX_TOKENS_PER_FILE = 20000;
  * `dist`). This mirrors the old findFiles exclude list, but the browser
  * search provider ignored that argument, so the walk applies it itself.
  */
-const EXCLUDED_SCAN_DIRECTORIES = new Set(["node_modules", ".git", ".ide-build", "dist", "out"]);
+const EXCLUDED_SCAN_DIRECTORIES = new Set([
+  "node_modules",
+  ".git",
+  "_git",
+  ".ide-build",
+  "dist",
+  "out",
+]);
 
 function fileExtension(path: string): string {
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));

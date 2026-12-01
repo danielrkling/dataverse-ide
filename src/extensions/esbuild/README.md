@@ -60,16 +60,16 @@ The output keeps the entry's base name (`src/app.ts` → `dist/app.js`). Set `en
 
 ## Commands
 
-| Command                                                | What it does                                                                                                             |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `esbuild: Build Current File`                          | Bundles the active editor's file. Alias: `esbuild: Build Active File…`.                                                  |
-| `esbuild: Build Workspace…`                            | Quick-picks a `.ts/.tsx/.js/.jsx/.mts/.cts` file (up to 200, excluding `node_modules`, `.ide-build`, `.git` and `dist`). |
-| `esbuild: Build Configured Entries`                    | Builds every configured entry point in one pass.                                                                         |
-| `esbuild: Start Watch` / `Stop Watch` / `Toggle Watch` | Rebuilds when a file the build reaches is saved.                                                                         |
-| `esbuild: Open esbuild.config.json`                    | Creates the config on first use, then opens it.                                                                          |
-| `esbuild: Reload Config`                               | Re-reads the config without restarting the extension.                                                                    |
-| `esbuild: Solid Compiler…`                             | Writes the `solid` mode (`off`, `v1`, `v2`).                                                                             |
-| `esbuild: Show Output`                                 | Opens the build log.                                                                                                     |
+| Command                                                | What it does                                                                                                                     |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `esbuild: Build Current File`                          | Bundles the active editor's file. Alias: `esbuild: Build Active File…`.                                                          |
+| `esbuild: Build Workspace…`                            | Quick-picks a `.ts/.tsx/.js/.jsx/.mts/.cts` file (up to 200, excluding `node_modules`, `.ide-build`, `.git`, `_git` and `dist`). |
+| `esbuild: Build Configured Entries`                    | Builds every configured entry point in one pass.                                                                                 |
+| `esbuild: Start Watch` / `Stop Watch` / `Toggle Watch` | Rebuilds when a file the build reaches is saved.                                                                                 |
+| `esbuild: Open esbuild.config.json`                    | Creates the config on first use, then opens it.                                                                                  |
+| `esbuild: Reload Config`                               | Re-reads the config without restarting the extension.                                                                            |
+| `esbuild: Solid Compiler…`                             | Writes the `solid` mode (`off`, `v1`, `v2`).                                                                                     |
+| `esbuild: Show Output`                                 | Opens the build log.                                                                                                             |
 
 ## Configuration
 

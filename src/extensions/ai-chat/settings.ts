@@ -20,13 +20,18 @@ export const DEFAULT_SYSTEM_PROMPT =
 
 export const DEFAULT_MAX_TOKENS = 4096;
 export const DEFAULT_TEMPERATURE = 0.2;
-export const DEFAULT_MAX_CONTEXT_CHARACTERS = 12000;
-export const DEFAULT_MAX_AGENT_STEPS = 10;
+export const DEFAULT_MAX_CONTEXT_CHARACTERS = 8000;
+export const DEFAULT_MAX_CONTEXT_TOKENS = 30000;
+export const DEFAULT_MAX_AGENT_STEPS = 20;
+export const DEFAULT_MAX_RUN_TOKENS = 300000;
+export const DEFAULT_DAILY_TOKEN_BUDGET = 5000000;
+export const DEFAULT_TOKENS_PER_MINUTE = 500000;
+export const DEFAULT_REQUESTS_PER_MINUTE = 120;
 export const MAX_INPUT_TOKENS = 128000;
 export const MAX_TOOL_FILE_BYTES = 256 * 1024;
 
-export const MAX_HISTORY_TURNS = 20;
-export const MAX_HISTORY_CHARACTERS = 24000;
+export const MAX_HISTORY_TURNS = 16;
+export const MAX_HISTORY_CHARACTERS = 16000;
 
 export type AiChatSettings = {
   baseUrl: string;
@@ -39,6 +44,11 @@ export type AiChatSettings = {
   temperature: number;
   includeActiveEditor: boolean;
   maxContextCharacters: number;
+  maxContextTokens: number;
+  maxRunTokens: number;
+  dailyTokenBudget: number;
+  tokensPerMinute: number;
+  requestsPerMinute: number;
   enableWorkspaceTools: boolean;
   maxAgentSteps: number;
   confirmWrites: boolean;
@@ -86,6 +96,29 @@ export function readAiChatSettings(
     maxContextCharacters: Math.max(
       0,
       numberSetting(config, "maxContextCharacters", DEFAULT_MAX_CONTEXT_CHARACTERS),
+    ),
+    maxContextTokens: Math.min(
+      MAX_INPUT_TOKENS,
+      Math.max(
+        4000,
+        Math.round(numberSetting(config, "maxContextTokens", DEFAULT_MAX_CONTEXT_TOKENS)),
+      ),
+    ),
+    maxRunTokens: Math.max(
+      10000,
+      Math.round(numberSetting(config, "maxRunTokens", DEFAULT_MAX_RUN_TOKENS)),
+    ),
+    dailyTokenBudget: Math.max(
+      10000,
+      Math.round(numberSetting(config, "dailyTokenBudget", DEFAULT_DAILY_TOKEN_BUDGET)),
+    ),
+    tokensPerMinute: Math.max(
+      1000,
+      Math.round(numberSetting(config, "tokensPerMinute", DEFAULT_TOKENS_PER_MINUTE)),
+    ),
+    requestsPerMinute: Math.max(
+      1,
+      Math.round(numberSetting(config, "requestsPerMinute", DEFAULT_REQUESTS_PER_MINUTE)),
     ),
     enableWorkspaceTools: config.get<boolean>("enableWorkspaceTools", true),
     maxAgentSteps: Math.min(

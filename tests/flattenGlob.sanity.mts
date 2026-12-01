@@ -77,10 +77,11 @@ assert.deepEqual(globBaseSegments("**/*.md"), []);
 assert.deepEqual(globBaseSegments("src/{feature,shared}/**/*.ts"), ["src"]);
 assert.deepEqual(globBaseSegments("src/{literal}/{a,b}.ts"), ["src"]);
 
-const excluded = new Set(["node_modules", "dist", ".git"]);
+const excluded = new Set(["node_modules", "dist", ".git", "_git"]);
 
 assert.equal(globStartsInside("node_modules/**/*.md", excluded), true);
 assert.equal(globStartsInside("packages/app/dist/**/*.d.ts", excluded), true);
+assert.equal(globStartsInside("_git/**/*.md", excluded), true);
 assert.equal(globStartsInside("src/**/*.ts", excluded), false);
 assert.equal(globStartsInside("**/*.md", excluded), false);
 assert.equal(globStartsInside("node_modulesx/**/*.ts", excluded), false);

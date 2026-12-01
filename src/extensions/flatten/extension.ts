@@ -66,7 +66,7 @@ const MAX_FILES_PER_GLOB = 10000;
 const MAX_DIRECTORIES_PER_GLOB = 20000;
 
 /* Directories that are never flattened, even when selected as a folder. */
-const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "node_modules", ".ide-build", "dist"]);
+const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "_git", "node_modules", ".ide-build", "dist"]);
 
 function isUriLike(value: unknown): value is vscodeType.Uri {
   return (
@@ -905,7 +905,7 @@ export default {
             markdownDescription:
               "Workspace-relative files, folders and glob patterns included by " +
               "`Flatten: Combine Configured Files into Markdown`. Folders are expanded " +
-              "recursively; `.git`, `node_modules`, `.ide-build` and `dist` are skipped unless " +
+              "recursively; `.git`, `_git`, `node_modules`, `.ide-build` and `dist` are skipped unless " +
               "a glob starts inside them. Globs use picomatch syntax (`*`, `**`, `?`, " +
               '`{a,b}`, `[...]`). Example: `["src", "node_modules/**/*.{md,d.ts}"]`.',
           },
