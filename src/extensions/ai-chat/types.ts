@@ -27,8 +27,10 @@ export type ChatMessage = {
   createdAt: number;
   toolCalls?: StoredToolCall[];
   error?: string;
-  /** True when the agent stopped because it hit maxAgentSteps. */
+  /** True when the agent stopped before a final answer. */
   incomplete?: boolean;
+  /** Human-readable reason for the stop, shown in the transcript. */
+  incompleteReason?: string;
 };
 
 export type ChatSession = {

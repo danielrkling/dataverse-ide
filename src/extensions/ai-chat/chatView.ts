@@ -1,5 +1,23 @@
+import { createHighlighter } from "@tanstack/highlight/core";
+import { createTanStackMarkdownHighlighter } from "@tanstack/highlight/markdown";
+import { css } from "@tanstack/highlight/languages/css";
+import { csharp } from "@tanstack/highlight/languages/csharp";
+import { html } from "@tanstack/highlight/languages/html";
+import { js } from "@tanstack/highlight/languages/js";
+import { json } from "@tanstack/highlight/languages/json";
+import { jsx } from "@tanstack/highlight/languages/jsx";
+import { markdown } from "@tanstack/highlight/languages/markdown";
+import { powershell } from "@tanstack/highlight/languages/powershell";
+import { shell } from "@tanstack/highlight/languages/shell";
+import { sql } from "@tanstack/highlight/languages/sql";
+import { ts } from "@tanstack/highlight/languages/ts";
+import { tsx } from "@tanstack/highlight/languages/tsx";
+import { yaml } from "@tanstack/highlight/languages/yaml";
+import {
+  createStreamingHtmlRenderer,
+  type StreamingHtmlRenderer,
+} from "@tanstack/markdown/html/streaming";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
 
 import type { ChatController } from "./controller.js";
 import type { ChatEvent, ChatMessage, ChatSession, ChatStatus, StoredToolCall } from "./types.js";
@@ -202,7 +220,7 @@ const CHAT_CSS = `
 }
 .di-chat-markdown > *:first-child { margin-top: 0; }
 .di-chat-markdown > *:last-child { margin-bottom: 0; }
-.di-chat-markdown p { margin: 0 0 .65em; }
+.di-chat-markdown p { margin: 0 0 .65em; white-space: pre-wrap; }
 .di-chat-markdown h1,
 .di-chat-markdown h2,
 .di-chat-markdown h3,
@@ -216,7 +234,28 @@ const CHAT_CSS = `
 .di-chat-markdown h3 { font-size: 1.08em; }
 .di-chat-markdown ul,
 .di-chat-markdown ol { margin: .4em 0 .7em; padding-left: 1.5em; }
-.di-chat-markdown li { margin: .15em 0; }
+.di-chat-markdown li { margin: .15em 0; white-space: pre-wrap; }
+.di-chat-markdown .th-token { color: inherit; }
+.di-chat-markdown .th-comment,
+.di-chat-markdown .th-meta,
+.di-chat-markdown .th-deleted { color: var(--vscode-editorLineNumber-foreground, #6a9955); font-style: italic; }
+.di-chat-markdown .th-keyword,
+.di-chat-markdown .th-command,
+.di-chat-markdown .th-operator { color: var(--vscode-symbolIcon-keywordForeground, #c586c0); }
+.di-chat-markdown .th-string,
+.di-chat-markdown .th-inserted,
+.di-chat-markdown .th-selector { color: var(--vscode-symbolIcon-stringForeground, #ce9178); }
+.di-chat-markdown .th-number,
+.di-chat-markdown .th-literal,
+.di-chat-markdown .th-attr { color: var(--vscode-symbolIcon-numberForeground, #b5cea8); }
+.di-chat-markdown .th-function { color: var(--vscode-symbolIcon-functionForeground, #dcdcaa); }
+.di-chat-markdown .th-type,
+.di-chat-markdown .th-tag { color: var(--vscode-symbolIcon-classForeground, #4ec9b0); }
+.di-chat-markdown .th-property,
+.di-chat-markdown .th-variable { color: var(--vscode-symbolIcon-propertyForeground, #9cdcfe); }
+.di-chat-markdown .th-heading { color: var(--vscode-symbolIcon-keywordForeground, #569cd6); font-weight: 600; }
+.di-chat-markdown .th-link { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: underline; }
+.di-chat-markdown .th-code-inline { color: var(--vscode-textPreformat-foreground, #d7ba7d); }
 .di-chat-markdown code {
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: .92em;
@@ -457,29 +496,45 @@ function prettyArguments(raw: string): string {
   }
 }
 
-async function renderMarkdown(text: string): Promise<string> {
-  try {
-    const rendered = String(await marked.parse(text, { async: true, gfm: true, breaks: true }));
+const markdownHighlighter = createHighlighter({
+  languages: [ts, tsx, js, jsx, json, html, css, shell, csharp, powershell, sql, yaml, markdown],
+});
+const codeHighlighter = createTanStackMarkdownHighlighter(markdownHighlighter);
+const MARKDOWN_OPTIONS = {
+  frontmatter: false,
+  headingIds: false,
+  highlighter: codeHighlighter,
+} as const;
 
-    return DOMPurify.sanitize(rendered, {
-      USE_PROFILES: { html: true },
-      FORBID_TAGS: [
-        "base",
-        "button",
-        "embed",
-        "form",
-        "iframe",
-        "input",
-        "link",
-        "meta",
-        "object",
-        "script",
-        "select",
-        "style",
-        "textarea",
-      ],
-      FORBID_ATTR: ["style"],
-    });
+function createMarkdownRenderer(): StreamingHtmlRenderer {
+  return createStreamingHtmlRenderer();
+}
+
+function sanitizeHtml(rendered: string): string {
+  return DOMPurify.sanitize(rendered, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: [
+      "base",
+      "button",
+      "embed",
+      "form",
+      "iframe",
+      "input",
+      "link",
+      "meta",
+      "object",
+      "script",
+      "select",
+      "style",
+      "textarea",
+    ],
+    FORBID_ATTR: ["style"],
+  });
+}
+
+function renderMarkdown(text: string, renderer: StreamingHtmlRenderer): string {
+  try {
+    return sanitizeHtml(renderer.render(text, MARKDOWN_OPTIONS));
   } catch {
     const pre = document.createElement("pre");
     pre.textContent = text;
@@ -491,12 +546,12 @@ async function renderMarkdown(text: string): Promise<string> {
 type MessageView = {
   root: HTMLElement;
   markdown?: HTMLElement;
+  markdownRenderer?: StreamingHtmlRenderer;
   tools?: HTMLElement;
   error?: HTMLElement;
   note?: HTMLElement;
   toolCards: Map<string, HTMLElement>;
   content: string;
-  renderToken: number;
 };
 
 export type ChatSurfaceOptions = {
@@ -765,7 +820,6 @@ export class ChatSurface {
       root,
       toolCards: new Map(),
       content: message.content,
-      renderToken: 0,
     };
 
     if (message.role === "user") {
@@ -785,6 +839,7 @@ export class ChatSurface {
     const markdown = document.createElement("div");
     markdown.className = "di-chat-markdown";
     view.markdown = markdown;
+    view.markdownRenderer = createMarkdownRenderer();
 
     root.append(role, markdown);
 
@@ -813,7 +868,8 @@ export class ChatSurface {
     if (message.incomplete) {
       const note = document.createElement("div");
       note.className = "di-chat-note";
-      note.textContent = "Stopped before the model produced a final answer.";
+      note.textContent =
+        message.incompleteReason ?? "Stopped before the model produced a final answer.";
       view.note = note;
       root.append(note);
     }
@@ -869,14 +925,15 @@ export class ChatSurface {
   private renderMessageContent(view: MessageView, content: string): void {
     view.content = content;
 
-    if (view.markdown == null) {
+    if (view.markdown == null || view.markdownRenderer == null) {
       return;
     }
 
     const markdown = view.markdown;
-    const token = ++view.renderToken;
+    const renderer = view.markdownRenderer;
 
     if (content.trim().length === 0) {
+      renderer.reset();
       markdown.replaceChildren();
       const typing = document.createElement("span");
       typing.className = "di-chat-typing";
@@ -885,21 +942,15 @@ export class ChatSurface {
       return;
     }
 
-    void renderMarkdown(content).then((html) => {
-      if (this.disposed || view.renderToken !== token) {
-        return;
-      }
-
-      markdown.innerHTML = html;
-      markdown.querySelectorAll("a").forEach((anchor) => {
-        anchor.setAttribute("target", "_blank");
-        anchor.setAttribute("rel", "noopener noreferrer");
-      });
-
-      if (this.isNearBottom()) {
-        this.scrollToBottom();
-      }
+    markdown.innerHTML = renderMarkdown(content, renderer);
+    markdown.querySelectorAll("a").forEach((anchor) => {
+      anchor.setAttribute("target", "_blank");
+      anchor.setAttribute("rel", "noopener noreferrer");
     });
+
+    if (this.isNearBottom()) {
+      this.scrollToBottom();
+    }
   }
 
   private updateDelta(messageId: string, content: string): void {

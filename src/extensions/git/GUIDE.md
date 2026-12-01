@@ -6,7 +6,9 @@ work with branches, review history, and push or pull without a desktop Git insta
 
 Use it for source control on a local folder workspace. The extension writes its Git metadata
 directory through the same File System Access handle as the editor. The directory is `.git`
-by default, but can be changed with `dataverseIde.git.metadataDirectoryName`.
+by default, but can be changed with `dataverseIde.git.metadataDirectoryName`. The suggested
+alternative, `_git`, is hidden from the explorer and search by default and is skipped by the
+workspace scanning tools.
 
 ## Before you start
 

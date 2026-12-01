@@ -56,6 +56,7 @@ import { registerConfigJsonSchemas } from "./extensions/shared/configJsonSchemas
 import { CommandsRegistry } from "@codingame/monaco-vscode-api/vscode/vs/platform/commands/common/commands";
 
 import { workspaceDirectoryHandle } from "./workspace/fsProvider.js";
+import { createSecretStorageProvider } from "./util/secretStorage.js";
 
 import { ensureOverlayDirsSetting } from "./workspace/opfsOverlay.js";
 import { ensureWorkspaceSwitcher } from "./workspace/workspaceSwitcher.js";
@@ -369,6 +370,21 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
       "window.menuBarVisibility": "classic",
 
       /*
+       * The git extension can store metadata in `_git` when Chromium blocks
+       * writes to `.git`. Hide that directory like the built-in `.git` entries
+       * so it does not appear in the explorer, search results, or file watcher.
+       */
+      "files.exclude": {
+        "**/_git": true,
+      },
+      "search.exclude": {
+        "**/_git": true,
+      },
+      "files.watcherExclude": {
+        "**/_git/**": true,
+      },
+
+      /*
        * Write dirty editor buffers through the File System Access API provider.
        */
       "files.autoSave": "afterDelay",
@@ -395,6 +411,7 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
         folderUri: rootUri,
       },
     },
+    secretStorageProvider: createSecretStorageProvider(),
   };
 
   registerWebviewAssets();

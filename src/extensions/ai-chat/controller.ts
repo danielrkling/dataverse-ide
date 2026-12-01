@@ -1,6 +1,5 @@
 import type * as vscodeType from "vscode";
 
-import { createChatCompletion, streamChatCompletion } from "./client.js";
 import { runAgent, type AgentEvent } from "./harness.js";
 import {
   MAX_HISTORY_CHARACTERS,
@@ -9,7 +8,7 @@ import {
   type AiChatSettings,
 } from "./settings.js";
 import { deleteChatSession, listChatSessions, loadChatSession, saveChatSession } from "./store.js";
-import { WORKSPACE_TOOL_PROMPT, WORKSPACE_TOOLS, executeWorkspaceTool } from "./tools.js";
+import { createWorkspaceTools } from "./tools.js";
 import {
   createId,
   createSession,
@@ -240,6 +239,14 @@ export class ChatController {
           `model=${modelIds(settings)[0] ?? settings.model}, turns=${turns.length}).`,
       );
 
+      const tools = settings.enableWorkspaceTools
+        ? createWorkspaceTools({
+            vscode: this.host.vscode,
+            workspaceRootUri: this.host.workspaceRootUri,
+            settings,
+          })
+        : [];
+
       const result = await runAgent({
         settings: {
           ...settings,
@@ -247,21 +254,18 @@ export class ChatController {
           workspaceRoot: this.workspace,
         },
         apiKey,
+        sessionId: this.session.id,
         turns,
         prompt: promptWithContext,
-        tools: WORKSPACE_TOOLS,
-        toolPrompt: WORKSPACE_TOOL_PROMPT,
+        tools,
         signal: runController.signal,
-        executeTool: (call) =>
-          executeWorkspaceTool(this.host.vscode, this.host.workspaceRootUri, settings, call),
         onEvent: (event) => this.handleAgentEvent(assistantMessage, event),
         onLog: (line) => this.host.outputChannel.appendLine(line),
-        runCompletion: createChatCompletion,
-        streamCompletion: streamChatCompletion,
       });
 
       if (result.incomplete != null) {
         assistantMessage.incomplete = true;
+        assistantMessage.incompleteReason = result.incomplete;
         this.host.outputChannel.appendLine(`[ai-chat] ${result.incomplete}`);
       }
 

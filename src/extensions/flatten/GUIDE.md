@@ -62,7 +62,7 @@ Paths resolve against the shell's current directory. The command prints the bund
   extglobs (`@(a|b)`) also work. Matching is case-insensitive.
 - If an entry exists as a literal file or folder, it is treated as a path even when its name
   contains glob characters, so folders like `src/app/[slug]` still work.
-- A glob may start inside a normally excluded folder (`node_modules`, `dist`, `.git`,
+- A glob may start inside a normally excluded folder (`node_modules`, `dist`, `.git`, `_git`,
   `.ide-build`) because traversal begins at the pattern's literal prefix. When it does, the
   default exclusions are disabled below that prefix, so package `dist` type definitions are
   included. Globs rooted elsewhere keep the normal exclusions. Each glob is capped at 10,000
@@ -102,7 +102,7 @@ Generated 2026-11-02T10:14:00.000Z — 3 file(s)
 ## Folder and glob rules
 
 - Folder selections recurse up to **500 files** per folder.
-- `.git`, `node_modules`, `.ide-build` and `dist` are excluded from folder recursion.
+- `.git`, `_git`, `node_modules`, `.ide-build` and `dist` are excluded from folder recursion.
 - Glob includes start at their literal prefix, so `node_modules/**/*.md` can read Markdown
   from `node_modules`. If that prefix is inside a normally excluded folder, exclusions are
   disabled for the rest of that glob's subtree.
@@ -135,7 +135,7 @@ markdown file, so it diffs and commits like any other.
 | `no readable text files in the selection`        | Everything selected was unreadable. Check permissions and that the paths exist.                                          |
 | `set "dataverseIde.flatten.include" …`           | The configured command has no include paths. Add workspace-relative files, folders or globs to the setting.              |
 | A file appears as a placeholder                  | Its extension is not in the known text list (for example an image or a binary), or it could not be read.                 |
-| Folder output is incomplete                      | Folder selections cap at 500 files and exclude `node_modules`, `dist`, `.git` and `.ide-build`.                          |
+| Folder output is incomplete                      | Folder selections cap at 500 files and exclude `node_modules`, `dist`, `.git`, `_git` and `.ide-build`.                  |
 | Glob output is incomplete                        | Globs cap at 10,000 matched files and 20,000 visited folders.                                                            |
 | Bundle is huge                                   | Select fewer files or a narrower folder/glob; there is no automatic size cap.                                            |
 

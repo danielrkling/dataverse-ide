@@ -186,7 +186,7 @@ Relative paths resolve against the shell's current directory. `node -e` and the 
 REPL are not available.
 
 Sync `fs` reads hydrate on demand by default. `--eager` preloads workspace files before the
-run (skipping `node_modules`, `.git`, `dist`, `.ide-build`; capped at 5000 paths / 64 MB),
+run (skipping `node_modules`, `.git`, `_git`, `dist`, `.ide-build`; capped at 5000 paths / 64 MB),
 which avoids retry restarts for scripts that read many files. `--lazy` forces the default.
 The same behavior is available through `dataverseIde.nodeRuntime.fsCache`.
 

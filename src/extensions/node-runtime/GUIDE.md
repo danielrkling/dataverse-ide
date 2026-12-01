@@ -37,8 +37,8 @@ full log.
 | `Node: Run File with Permissions…`        | Same as Run File, but asks for the permission level first. |
 | `Node: Run Active File with Permissions…` | Same as Run Active File, with a permission prompt.         |
 
-`Run File` scans `*`, `src/*` and `scripts/*`, excluding `node_modules`, `.git`, `.ide-build`
-and `dist`, and shows up to 500 candidates.
+`Run File` scans `*`, `src/*` and `scripts/*`, excluding `node_modules`, `.git`, `_git`,
+`.ide-build` and `dist`, and shows up to 500 candidates.
 
 ## Permissions
 
@@ -67,7 +67,7 @@ miss, the runtime reads just that path through `vscode.workspace.fs`, and the ru
 Set `dataverseIde.nodeRuntime.fsCache` to `eager` to preload workspace files before the run.
 This avoids repeated retry restarts for scripts that read many files. The eager scan:
 
-- skips `node_modules`, `.git`, `dist` and `.ide-build`
+- skips `node_modules`, `.git`, `_git`, `dist` and `.ide-build`
 - stops after 5000 paths or 64 MB of file contents
 - leaves anything beyond those caps lazy
 

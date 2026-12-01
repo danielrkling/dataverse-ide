@@ -900,7 +900,7 @@ export default {
       async () => {
         const uris = await vscode.workspace.findFiles(
           "**/*.{html,htm}",
-          "{**/node_modules/**,**/.ide-build/**,**/.git/**,**/dist/**}",
+          "{**/node_modules/**,**/.ide-build/**,**/.git/**,**/_git/**,**/dist/**}",
           200,
         );
 
