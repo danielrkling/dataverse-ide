@@ -20,6 +20,23 @@ no sync-back step.
 3. Run `node scripts/build.ts` or `npm run build`.
 4. Type `exit` or press <kbd>Ctrl</kbd>+<kbd>D</kbd> on an empty prompt to close the terminal.
 
+## Editing and history
+
+- <kbd>Tab</kbd> completes commands, workspace paths, `cd` targets and `npm run <script>`
+  names. Press it twice to list ambiguous candidates.
+- Arrow keys move the cursor inside the line; <kbd>Home</kbd>/<kbd>End</kbd>,
+  <kbd>Delete</kbd>, <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>/<kbd>K</kbd>/<kbd>U</kbd>/<kbd>W</kbd>
+  and word movement work like a normal shell.
+- <kbd>Ctrl</kbd>+<kbd>R</kbd> starts reverse history search; type part of a command and press
+  <kbd>Ctrl</kbd>+<kbd>R</kbd> again to go further back.
+- Commands that take more than a second show their duration; failures show `[exit N]`.
+
+## Streaming output
+
+`node`, `npx`, `npm run`/`test`/`start` and simple single-command package scripts stream to
+the terminal as they run. Scripts that use pipes, redirection or compound shell syntax still
+inherit just-bash's buffered execution and print when they finish.
+
 ## Commands
 
 | Command                         | What it does                                                                                                                           |

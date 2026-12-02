@@ -1,5 +1,7 @@
 import type * as vscodeType from "vscode";
 
+import { registerFileUrlOnce } from "./fileUrls.js";
+
 /*
  * Colocated extension READMEs.
  *
@@ -29,7 +31,12 @@ export function registerExtensionReadme(
   registerFileUrl: RegisterReadmeFile,
   content: string,
 ): void {
-  registerFileUrl(EXTENSION_README_PATH, readmeDataUrl(content), "text/markdown");
+  registerFileUrlOnce(
+    registerFileUrl,
+    EXTENSION_README_PATH,
+    readmeDataUrl(content),
+    "text/markdown",
+  );
 }
 
 /** Open the Extensions view details page on an extension's README tab. */

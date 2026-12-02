@@ -25,6 +25,7 @@ import { createProcess } from "almostnode";
 
 import { createRuntimeFs } from "../src/extensions/node-runtime/fsShim.ts";
 import { createModuleLoader } from "../src/extensions/node-runtime/loader.ts";
+import { formatStack, registerSourceMap } from "../src/extensions/node-runtime/sourceMaps.ts";
 import {
   rewriteDynamicImports,
   transpileModule,
@@ -192,6 +193,23 @@ assert.equal(written, "flushed");
 assert.equal(mixed, "sync-then-async");
 assert.equal(asyncFile, "async-ok");
 
+await writeFile(
+  join(root, "src", "boom.ts"),
+  ["export function boom(): void {", '  throw new Error("mapped");', "}"].join("\n"),
+);
+
+const boomModule = (await loader.run("src/boom.ts")) as { boom: () => void };
+
+try {
+  boomModule.boom();
+  assert.fail("boom() should throw");
+} catch (error) {
+  const formatted = formatStack((error as Error).stack ?? "");
+
+  assert.match(formatted, /src\/boom\.ts:\d+:\d+/);
+  assert.doesNotMatch(formatted, /dataverse-node/);
+}
+
 /*
  * Eager fs cache: preload fills the sync maps, directory listings work, the
  * byte cap leaves paths lazy, and a preloaded sync read needs no retry.
@@ -271,8 +289,14 @@ const dynamicModule = await transpileModule(
   'export const load = () => import("./target.js");',
 );
 
-assert.match(dynamicModule, /require\("\.\/target\.js"\)/);
-assert.doesNotMatch(dynamicModule, /(?<![.$\w])import\s*\(/);
+assert.match(dynamicModule.code, /require\("\.\/target\.js"\)/);
+assert.doesNotMatch(dynamicModule.code, /(?<![.$\w])import\s*\(/);
+assert.ok(dynamicModule.map != null, "workspace modules should carry a source map");
+
+registerSourceMap("src/dynamic.js", dynamicModule.map, 0);
+const formatted = formatStack("Error: boom\n    at run (dataverse-node:///src/dynamic.js:1:1)");
+assert.match(formatted, /src\/dynamic\.js:\d+:\d+/);
+assert.doesNotMatch(formatted, /dataverse-node/);
 
 await writeFile(join(root, "src", "legacy-target.mjs"), 'export const value = "legacy-ok";\n');
 await writeFile(

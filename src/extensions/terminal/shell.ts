@@ -28,6 +28,8 @@ export type ShellSession = {
   readonly cwd: string;
   readonly env: Record<string, string>;
   exec: (command: string, signal?: AbortSignal) => Promise<BashExecResult>;
+  /** Forward the terminal size to commands that render columns. */
+  setDimensions: (columns: number, rows: number) => void;
   dispose: () => void;
 };
 
@@ -38,6 +40,8 @@ export function createShellSession(options: ShellSessionOptions): ShellSession {
     ...options.env,
     PWD: cwd,
   };
+  let columns = 80;
+  let rows = 24;
 
   const bash = new Bash({
     fs: options.fs,
@@ -66,7 +70,11 @@ export function createShellSession(options: ShellSessionOptions): ShellSession {
     async exec(command: string, signal?: AbortSignal): Promise<BashExecResult> {
       const execOptions: ExecOptions = {
         cwd,
-        env,
+        env: {
+          ...env,
+          COLUMNS: String(columns),
+          LINES: String(rows),
+        },
         signal,
       };
       const result = await bash.exec(command, execOptions);
@@ -85,6 +93,11 @@ export function createShellSession(options: ShellSessionOptions): ShellSession {
       env = { ...result.env, PWD: cwd };
 
       return result;
+    },
+
+    setDimensions(nextColumns: number, nextRows: number): void {
+      columns = Math.max(20, nextColumns);
+      rows = Math.max(4, nextRows);
     },
 
     dispose(): void {

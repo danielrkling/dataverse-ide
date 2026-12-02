@@ -368,6 +368,19 @@ The active `node-runtime` extension runs directly against the workspace:
   honors `_write`/`end`, which glob-based CLIs rely on.
 - `v8` (`startupSnapshot`, JSON-backed serialize) and `readline` cursor/input
   shims cover tools that probe those builtins.
+- CodeLens (`Run`, `Run with options…`) and a status bar item expose the runtime;
+  `Node: Run with Options…` remembers args, cwd and env per file.
+- File CodeLens is entrypoint-aware by default
+  (`dataverseIde.nodeRuntime.codeLens`: `auto` | `always` | `off`). `auto` shows
+  `Run` only on likely Node scripts: files under `scripts/`, `tools/`, `bin/`,
+  `cli/`, `tasks/`, `jobs/` or `migrations/`, plus root-level files that use Node
+  APIs. Front-end `.tsx`/`.jsx` and `src/` modules are skipped. `Run with options…`
+  is in the editor context menu and command palette; `always` adds a second lens
+  to every runnable file.
+- `package.json` scripts always get a `Run <script>` CodeLens.
+- Failures are classified into missing package (offers install + rerun),
+  permission/network (offers Trusted), and native/stub limitations. Stack traces
+  for workspace TS/JSX files are source-mapped to the original `file:line:col`.
 - `dataverseIde.nodeRuntime.fsCache` selects the sync-fs strategy: `lazy`
   (default, per-path hydration) or `eager` (preload workspace files, skipping
   `node_modules`/`.git`/`_git`/`dist`/`.ide-build`, capped at 5000 paths / 64 MB).
@@ -395,6 +408,12 @@ embeds. It does **not** use almostnode's `VirtualFS` or `createContainer()`:
   needs `getTerminalServiceOverride()` for the panel UI - no pty backend.
 - `node` is a custom command that delegates to `node-runtime`, and `npm`
   reuses the npm extension's direct installer.
+- The terminal editor supports cursor movement, `Tab` completion for
+  commands/paths/npm scripts, `Ctrl-R` history search, and shows timing or a
+  non-zero exit code after each command.
+- `node`, `npx`, `npm run`/`test`/`start` and simple single-command package
+  scripts stream output live. Compound scripts still use just-bash's buffered
+  execution.
 - Command history is persisted in the `dataverse-ide` IndexedDB database
   (`terminalHistory` store, one record per workspace, last 1000 commands);
   `dataverseIde.terminal.history` toggles it.

@@ -16,6 +16,8 @@ import {
   permissionsForLevel,
   type NodePermissionLevel,
 } from "./permissions.js";
+import { classifyRuntimeError, type RuntimeIssue } from "./errorInfo.js";
+import { formatStack } from "./sourceMaps.js";
 import {
   DEFAULT_NODE_FS_CACHE,
   EAGER_FS_EXCLUDE,
@@ -31,6 +33,10 @@ export type DirectNodeRunOptions = {
   cwd?: string;
   /** Arguments after the script path (process.argv.slice(2)). */
   argv?: string[];
+  /** Extra environment variables for process.env. */
+  env?: Record<string, string>;
+  /** Abort a run before it starts or while it is waiting for async work. */
+  signal?: AbortSignal;
   level?: NodePermissionLevel;
   /** `lazy` hydrates on demand; `eager` preloads workspace files first. */
   fsCache?: NodeFsCacheMode;
@@ -38,6 +44,8 @@ export type DirectNodeRunOptions = {
   stderr?: (data: string) => void;
   /** Runtime status lines (start/finish/retry). Defaults to the output channel. */
   log?: (line: string) => void;
+  /** Classified failure, for install/permission quick actions. */
+  onIssue?: (issue: RuntimeIssue) => void;
   /** Prefix console output with `[node:<method>]` (default true). */
   prefixConsole?: boolean;
 };
@@ -117,6 +125,11 @@ export function createDirectNodeEngine(
     const level = options.level ?? "trusted";
     const permissions = permissionsForLevel(level);
     const fsCache = options.fsCache ?? DEFAULT_NODE_FS_CACHE;
+
+    if (options.signal?.aborted === true) {
+      return 130;
+    }
+
     /*
      * Imported on first run so extension activation does not pull the
      * almostnode shims or esbuild-wasm into the boot chunk.
@@ -205,6 +218,7 @@ export function createDirectNodeEngine(
       cwd: cwd.length === 0 ? "/" : `/${cwd}`,
       env: {
         NODE_ENV: "development",
+        ...options.env,
       },
       onStdout: stdout,
       onStderr: stderr,
@@ -276,6 +290,11 @@ export function createDirectNodeEngine(
 
       await waitForEntryPromise(entryExports);
 
+      if (options.signal != null && options.signal.aborted) {
+        exitCode = 130;
+        stderr("[node] Cancelled.\n");
+      }
+
       /*
        * CJS modules return synchronously even when they start async work
        * (`void main()`, top-level await, fs/promises chains). Wait for the
@@ -288,13 +307,25 @@ export function createDirectNodeEngine(
       const message = error instanceof Error ? error.message : String(error);
       const exit = /^Process exited with code (\d+)/.exec(message);
 
-      if (exit != null) {
+      if (options.signal != null && options.signal.aborted) {
+        exitCode = 130;
+        stderr("[node] Cancelled.\n");
+        log("[node] Cancelled.");
+      } else if (exit != null) {
         exitCode = Number(exit[1]);
         log(`[node] Exited with code ${exitCode}.`);
       } else {
         exitCode = 1;
-        stderr(`[node] Uncaught: ${message}\n`);
-        log(`[node] Uncaught: ${message}`);
+
+        const issue = classifyRuntimeError(error);
+
+        options.onIssue?.(issue);
+
+        const stack = error instanceof Error && error.stack != null ? formatStack(error.stack) : "";
+        const detail = stack.includes(message) ? stack : `${message}\n${stack}`;
+
+        stderr(`[node] ${detail.trim()}\n`);
+        log(`[node] ${issue.summary}`);
 
         if (options.log == null) {
           outputChannel.show(true);

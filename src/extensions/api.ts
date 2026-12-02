@@ -51,6 +51,7 @@ import { IExtensionService } from "@codingame/monaco-vscode-api/vscode/vs/workbe
 
 import { consumePlaceholder } from "./placeholders.js";
 import { registerExtensionIcon, withExtensionIcon } from "./icons.js";
+import { registerFileUrlOnce } from "./shared/fileUrls.js";
 import { EXTENSION_README_PATH } from "./shared/readme.js";
 
 /*
@@ -321,7 +322,11 @@ export async function contributeExtensionManifest(input: {
   );
 
   if (input.views != null) {
-    registerFileUrl(activitybarIconPath(input.id), input.views.icon ?? DEFAULT_ACTIVITYBAR_ICON);
+    registerFileUrlOnce(
+      registerFileUrl,
+      activitybarIconPath(input.id),
+      input.views.icon ?? DEFAULT_ACTIVITYBAR_ICON,
+    );
   }
 
   registerExtensionIcon(input.id, registerFileUrl);

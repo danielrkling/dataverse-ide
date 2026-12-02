@@ -1,5 +1,15 @@
 # Overall
 
+- [fixed 2026-11-24] "command 'dataverseIde.terminal.new' not found" (and every
+  other in-house command): all extensions failed activation with
+  `file 'extension-file://…/extension-icon.svg/' already exists`.
+  Placeholder manifests register the icon/README paths before the workbench
+  starts, then the real manifest registered the same paths again. New
+  `extensions/shared/fileUrls.ts` (`registerFileUrlOnce`) makes icon, README
+  and activity-bar registration idempotent (and swallows the registry's
+  duplicate-path error). Verified in dev and in the production build served
+  with `serve-dataverse-like.mjs`: all extensions activate and
+  `Terminal: New Dataverse Shell` opens an xterm terminal.
 - [removed 2026-11-02] Dropped the `rolldown` and `rollup` extensions (and the old
   old almostnode-engine runtime extension). esbuild is the only bundler; the direct
   `node-runtime` engine is the only Node runtime. Removed deps: `rolldown`,
@@ -11,6 +21,36 @@
 - can we persist node_modules differently?
 
 # Terminal
+
+- [added 2026-11-24] terminal UX pass:
+  - `terminal/lineEditor.ts` + `pty.ts`: cursor-aware line editing (arrows,
+    Home/End, Delete, Ctrl-A/E/K/U/W, word movement), `Tab` completion for
+    commands, paths, `cd` targets and `npm run` scripts, `Ctrl-R` reverse
+    history search, and timing/exit-status feedback after commands.
+  - `commands.ts`: `node`, `npx`, `npm run`/`test`/`start` and simple
+    single-command package scripts go straight to `node-runtime` so output
+    streams live; compound scripts stay with just-bash. `npm install`
+    progress also streams.
+  - `engine.ts` accepts `env`/`signal`, classifies failures via
+    `node-runtime/errorInfo.ts`, and exposes `onIssue` for install/permission
+    actions. Missing modules offer "Install and rerun" through the npm
+    installer; permission/network failures offer "Run with Trusted".
+  - `transpile.ts`/`sourceMaps.ts` emit source maps for workspace files and map
+    runtime stack frames back to `file:line:col`; `@jridgewell/trace-mapping`
+    is now a direct dependency.
+  - `node-runtime/extension.ts`: CodeLens on runnable files and package.json
+    scripts, a status bar item, `Node: Run with Options…` (args/cwd/env saved
+    per file in IndexedDB), `Node: Run Last File Again`, and cancellable run
+    progress. File lenses are entrypoint-aware
+    (`dataverseIde.nodeRuntime.codeLens`: `auto` | `always` | `off`); `auto`
+    skips front-end `.tsx`/`.jsx` and `src/` modules, showing `Run` only under
+    `scripts/`/`tools/`/`bin/`/`cli/`/`tasks/` or root files with Node APIs.
+  - Sanity harnesses: `tests/terminalLineEditor.sanity.mts`,
+    `tests/runtimeErrors.sanity.mts`; `tests/nodeRuntime.sanity.mts` now covers
+    source-mapped stacks.
+  - Follow-ups: bare `node_modules/.bin` commands (`tsc`, `vite`) still need a
+    resolver; stdin/REPL; worker-hosted shell; parse `tsc`/`eslint` output into
+    Problems.
 
 - [added 2026-11-06] `terminal` extension: native VS Code terminal backed by just-bash
   (the shell almostnode embeds) over `vscode.workspace.fs`. No almostnode

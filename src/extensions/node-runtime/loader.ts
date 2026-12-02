@@ -20,6 +20,7 @@ import { createPackageResolver } from "../shared/workspaceResolver.js";
 
 import { createBuiltins, type Builtins, type RequireFunction } from "./builtins.js";
 import { MissingPathError, type RuntimeFs } from "./fsShim.js";
+import { registerSourceMap, sourceUrlFor } from "./sourceMaps.js";
 import { collectModuleSpecifiers, rewriteDynamicImports, transpileModule } from "./transpile.js";
 import { dirname, joinPath, normalizePath, type WorkspaceFs } from "./workspace.js";
 
@@ -120,6 +121,7 @@ type ModuleRecord = {
   path: string;
   source: string;
   code: string;
+  map?: unknown;
   json: boolean;
 };
 
@@ -354,9 +356,13 @@ export function createModuleLoader(options: {
       }
 
       let code: string;
+      let map: unknown;
 
       try {
-        code = await transpileModule(normalized, source);
+        const transpiled = await transpileModule(normalized, source);
+
+        code = transpiled.code;
+        map = transpiled.map;
       } catch (error) {
         throw new Error(
           `Transpiling '${normalized}' failed: ` +
@@ -368,6 +374,7 @@ export function createModuleLoader(options: {
         path: normalized,
         source,
         code,
+        map,
         json: false,
       });
 
@@ -558,8 +565,9 @@ export function createModuleLoader(options: {
       };
 
       const moduleFunction = createModuleFunctionConstructor(dynamicImport);
-
-      const wrapped = `(function($exports, $require, $module, $filename, $dirname, $process, $console, $Buffer, $global, $importMeta, $dynamicImport, $fetch, $Function) {
+      const sourceUrl = sourceUrlFor(normalized);
+      const codeWithSource = `${record.code}\n//# sourceURL=${sourceUrl}`;
+      const wrappedPrefix = `(function($exports, $require, $module, $filename, $dirname, $process, $console, $Buffer, $global, $importMeta, $dynamicImport, $fetch, $Function) {
 var exports = $exports;
 var require = $require;
 var module = $module;
@@ -574,9 +582,14 @@ var __dynamicImport = $dynamicImport;
 var fetch = $fetch;
 var Function = $Function;
 return (function() {
-${record.code}
+`;
+      const wrapped = `${wrappedPrefix}${codeWithSource}
 }).call(this);
 })`;
+
+      if (record.map != null) {
+        registerSourceMap(normalized, record.map, wrappedPrefix.split("\n").length - 1);
+      }
 
       const factory = new Function(`return ${wrapped}`)() as (
         this: unknown,

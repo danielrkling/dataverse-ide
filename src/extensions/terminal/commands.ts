@@ -13,6 +13,7 @@ import type * as vscodeType from "vscode";
 import type { Command, CommandContext, CustomCommand, ExecResult } from "just-bash";
 
 import type { DirectNodeEngine } from "../node-runtime/engine.js";
+import type { RuntimeIssue } from "../node-runtime/errorInfo.js";
 import { getNodeFsCacheMode, type NodeFsCacheMode } from "../node-runtime/fsCache.js";
 import type { NodePermissionLevel } from "../node-runtime/permissions.js";
 
@@ -52,6 +53,7 @@ const SHELL_HELP = `Dataverse shell commands:
   open <file>             open a workspace file in the editor
   code <file>             alias for open
 
+Tab completes commands and paths; Ctrl-R searches command history.
 Everything else is provided by just-bash: ls, cat, grep, sed, awk, find,
 cp, mv, rm, mkdir, echo, printf, jq, yq, tar, ... .
 `;
@@ -133,6 +135,146 @@ async function runNpmScript(
     env: ctx.exportedEnv,
     stdin: ctx.stdin,
   });
+}
+
+/*
+ * Parses a package.json script that consists of one external command. The
+ * terminal can then run it through the Node engine directly, which streams
+ * output line by line instead of buffering until just-bash finishes.
+ *
+ * Anything with shell operators, expansions or a builtin is left to
+ * just-bash, because reproducing its parser here would be worse than the
+ * occasional buffered command.
+ */
+function parseSimpleScript(script: string): { command: string; args: string[] } | undefined {
+  if (/[|&;<>()$`#\n\r]/.test(script)) {
+    return undefined;
+  }
+
+  const words: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index];
+
+    if (quote != null) {
+      if (char === quote) {
+        quote = undefined;
+      } else if (char === "\\" && quote === '"' && index + 1 < script.length) {
+        index += 1;
+        current += script[index];
+      } else {
+        current += char;
+      }
+
+      continue;
+    }
+
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+
+    if (char === "\\" && index + 1 < script.length) {
+      index += 1;
+      current += script[index];
+      continue;
+    }
+
+    if (/\s/.test(char)) {
+      if (current.length > 0) {
+        words.push(current);
+        current = "";
+      }
+
+      continue;
+    }
+
+    current += char;
+  }
+
+  if (quote != null) {
+    return undefined;
+  }
+
+  if (current.length > 0) {
+    words.push(current);
+  }
+
+  if (words.length === 0) {
+    return undefined;
+  }
+
+  return { command: words[0], args: words.slice(1) };
+}
+
+/*
+ * Run a script through the Node engine when it is a single installed bin.
+ * Returns undefined when the script needs the shell.
+ */
+async function runSimpleScript(
+  options: ShellCommandOptions,
+  ctx: CommandContext,
+  script: string,
+  extraArgs: string[],
+): Promise<ExecResult | undefined> {
+  const parsed = parseSimpleScript(script);
+
+  if (parsed == null) {
+    return undefined;
+  }
+
+  const argv = [...parsed.args, ...extraArgs];
+
+  if (parsed.command === "node") {
+    const entry = argv[0];
+
+    if (entry == null || entry.startsWith("-")) {
+      return undefined;
+    }
+
+    return runNodeEntry(options, ctx, entry, argv.slice(1), undefined, "npm");
+  }
+
+  if (parsed.command === "npx") {
+    return undefined;
+  }
+
+  const bin = await findInstalledBinByName(options.fs, parsed.command);
+
+  if (bin == null) {
+    return undefined;
+  }
+
+  const packageRoot = options.fs.resolvePath("/", `node_modules/${bin.packageName}`);
+  const binPath = options.fs.resolvePath(packageRoot, bin.path);
+
+  if (binPath !== packageRoot && !binPath.startsWith(`${packageRoot}/`)) {
+    return undefined;
+  }
+
+  return runNodeEntry(options, ctx, binPath, argv, undefined, "npm");
+}
+
+async function runPackageScript(
+  options: ShellCommandOptions,
+  ctx: CommandContext,
+  script: string,
+  extraArgs: string[],
+  label: string,
+): Promise<ExecResult> {
+  const direct = await runSimpleScript(options, ctx, script, extraArgs);
+
+  if (direct != null) {
+    return direct;
+  }
+
+  if (options.output.isStreaming()) {
+    options.output.write(`${label}: ${script}\n`);
+  }
+
+  return runNpmScript(ctx, script, extraArgs);
 }
 
 function unscopedPackageName(name: string): string {
@@ -493,7 +635,13 @@ function createNpmCommand(options: ShellCommandOptions, defineCommand: DefineCom
           continue;
         }
 
-        const result = await runNpmScript(ctx, hookScript, hook === scriptName ? extraArgs : []);
+        const result = await runPackageScript(
+          options,
+          ctx,
+          hookScript,
+          hook === scriptName ? extraArgs : [],
+          `npm ${hook}`,
+        );
 
         stdout += result.stdout;
         stderr += result.stderr;
@@ -512,7 +660,7 @@ function createNpmCommand(options: ShellCommandOptions, defineCommand: DefineCom
 
       return script == null
         ? error('npm: missing script "test".')
-        : runNpmScript(ctx, script, rest);
+        : runPackageScript(options, ctx, script, rest, "npm test");
     }
 
     if (subcommand === "start") {
@@ -521,11 +669,12 @@ function createNpmCommand(options: ShellCommandOptions, defineCommand: DefineCom
 
       return script == null
         ? error('npm: missing script "start".')
-        : runNpmScript(ctx, script, rest);
+        : runPackageScript(options, ctx, script, rest, "npm start");
     }
 
     if (subcommand === "install" || subcommand === "i" || subcommand === "add") {
       const { specs, section, save } = parseInstallArgs(rest);
+      const streaming = options.output.isStreaming();
       let stdout = "";
 
       try {
@@ -540,7 +689,11 @@ function createNpmCommand(options: ShellCommandOptions, defineCommand: DefineCom
             includeDev: true,
             save,
             onProgress: (message) => {
-              stdout += `${message}\n`;
+              if (streaming) {
+                options.output.write(`${message}\n`);
+              } else {
+                stdout += `${message}\n`;
+              }
             },
           },
           section,
@@ -571,17 +724,21 @@ async function runNodeEntry(
   argv: string[],
   fsCacheOverride: NodeFsCacheMode | undefined,
   label: string,
+  levelOverride?: NodePermissionLevel,
+  allowIssueActions = true,
 ): Promise<ExecResult> {
   const streaming = options.output.isStreaming();
   let stdout = "";
   let stderr = "";
+  const issues: RuntimeIssue[] = [];
 
   try {
     const engine = await options.engine();
     const exitCode = await engine.runProgram(entry, {
       cwd: ctx.cwd,
       argv,
-      level: options.level,
+      env: ctx.exportedEnv,
+      level: levelOverride ?? options.level,
       fsCache: fsCacheOverride ?? getNodeFsCacheMode(options.vscode, options.rootUri),
       stdout: (data) => {
         if (streaming) {
@@ -600,13 +757,120 @@ async function runNodeEntry(
       log: () => {
         /* The terminal owns the prompt; runtime status stays out of it. */
       },
+      onIssue: (issue) => issues.push(issue),
       prefixConsole: false,
     });
+
+    if (issues.length > 0 && allowIssueActions && streaming) {
+      const action = await presentRuntimeIssue(options, issues[0] as RuntimeIssue, entry, label);
+
+      if (action === "rerun-trusted") {
+        return runNodeEntry(options, ctx, entry, argv, fsCacheOverride, label, "trusted", false);
+      }
+
+      if (action === "rerun") {
+        return runNodeEntry(
+          options,
+          ctx,
+          entry,
+          argv,
+          fsCacheOverride,
+          label,
+          levelOverride,
+          false,
+        );
+      }
+    }
+
+    if (!streaming && issues.length > 0) {
+      const issue = issues[0] as RuntimeIssue;
+
+      if (!issue.message.includes(issue.summary)) {
+        stderr += `${issue.summary}\n`;
+      }
+    }
 
     return { stdout, stderr, exitCode };
   } catch (runError) {
     return error(`${label}: ${runError instanceof Error ? runError.message : String(runError)}`);
   }
+}
+
+async function presentRuntimeIssue(
+  options: ShellCommandOptions,
+  issue: RuntimeIssue,
+  entry: string,
+  label: string,
+): Promise<"rerun" | "rerun-trusted" | undefined> {
+  if (issue.kind === "missing-module" && issue.packageName != null) {
+    const packageName = issue.packageName;
+    const action = await options.vscode.window.showWarningMessage(
+      `${label} (${entry}): ${issue.summary}`,
+      "Install and rerun",
+      "Install only",
+      "Show output",
+    );
+
+    if (action === "Show output") {
+      return undefined;
+    }
+
+    if (action === "Install and rerun" || action === "Install only") {
+      try {
+        const { directInstall } = await import("../npm/directInstaller.js");
+
+        await directInstall(
+          options.vscode,
+          options.rootUri,
+          {
+            specs: [packageName],
+            save: true,
+            onProgress: (message) => options.output.write(`${message}\n`),
+          },
+          "dependencies",
+        );
+
+        await options.fs.refreshIndex();
+      } catch (installError) {
+        options.output.write(
+          `npm: install failed: ${
+            installError instanceof Error ? installError.message : String(installError)
+          }\n`,
+        );
+        return undefined;
+      }
+
+      return action === "Install and rerun" ? "rerun" : undefined;
+    }
+
+    return undefined;
+  }
+
+  if (issue.kind === "permission" || issue.kind === "network") {
+    const canElevate = options.level !== "trusted";
+    const action = await options.vscode.window.showWarningMessage(
+      `${label}: ${issue.summary}`,
+      ...(canElevate ? ["Run with Trusted"] : []),
+      "Show output",
+    );
+
+    if (action === "Run with Trusted" && canElevate) {
+      return "rerun-trusted";
+    }
+
+    return undefined;
+  }
+
+  if (issue.kind === "native" || issue.kind === "unsupported") {
+    await options.vscode.window.showWarningMessage(`${label}: ${issue.summary}`, "OK");
+    return undefined;
+  }
+
+  if (issue.kind === "missing-module") {
+    await options.vscode.window.showWarningMessage(`${label}: ${issue.summary}`, "OK");
+  }
+
+  return undefined;
 }
 
 function createNpxCommand(options: ShellCommandOptions, defineCommand: DefineCommand) {

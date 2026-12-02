@@ -20,13 +20,50 @@ Dependencies`). The runtime does not download packages on demand.
 ## Quick start
 
 1. Open a `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` or `.cjs` file.
-2. Run `Node: Run Active File`, or `Node: Run File` to pick from the workspace.
+2. Click **Run** above the file, or run `Node: Run Active File`, or use `Node: Run File` to
+   pick from the workspace.
 3. Read the result in **Output → Dataverse IDE: node-runtime**.
-4. For a one-off different permission level, run `Node: Run Active File with Permissions…`
+4. To set arguments, a working directory or environment variables, run
+   `Node: Run with Options…` (or click **Run with options…** above the file).
+5. For a one-off different permission level, run `Node: Run Active File with Permissions…`
    and pick the level.
 
-A non-zero exit code is reported with an error notification; the output channel keeps the
-full log.
+The status bar shows the current permission level and whether a run is active. Click it for
+run/status actions. A non-zero exit code is reported with an error notification; the output
+channel keeps the full log.
+
+File CodeLens is entrypoint-aware by default. `dataverseIde.nodeRuntime.codeLens` controls it:
+
+- `auto` (default) — `Run` on likely Node scripts: `scripts/`, `tools/`, `bin/`, `cli/`,
+  `tasks/`, `jobs/`, `migrations/`, and root-level files that use Node APIs. Front-end
+  `.tsx`/`.jsx` and `src/` modules are skipped.
+- `always` — every runnable file gets `Run` and `Run with options…`.
+- `off` — no file CodeLens; `package.json` script lenses stay.
+
+`Run with options…` remains in the command palette and the editor context menu.
+
+## Run options
+
+`Node: Run with Options…` prompts for:
+
+- arguments passed to `process.argv.slice(2)`;
+- a workspace-relative working directory (defaults to the file's directory);
+- comma-separated `KEY=VALUE` environment variables.
+
+The options are remembered per file and reused by later **Run** invocations. `Node: Run Last
+File Again` reruns the last entry with its saved options.
+
+## Errors
+
+Failures are classified:
+
+- **Missing package** — offers **Install and rerun** using the npm extension.
+- **Permission/network denied** — offers **Run with Trusted**.
+- **Native add-on or stubbed Node API** — explains the browser-runtime limit and links to the
+  output channel.
+
+Stack traces for workspace TypeScript/JSX files are source-mapped back to
+`file:line:column`; click the location in the output channel or terminal to open it.
 
 ## Commands
 
@@ -34,8 +71,11 @@ full log.
 | ----------------------------------------- | ---------------------------------------------------------- |
 | `Node: Run File`                          | Quick-picks an entry from the workspace and runs it.       |
 | `Node: Run Active File`                   | Runs the file in the active editor when it is runnable.    |
+| `Node: Run with Options…`                 | Runs the active/file picked entry with args, cwd and env.  |
+| `Node: Run Last File Again`               | Reruns the last entry with its saved options.              |
 | `Node: Run File with Permissions…`        | Same as Run File, but asks for the permission level first. |
 | `Node: Run Active File with Permissions…` | Same as Run Active File, with a permission prompt.         |
+| `Node: Show Runtime Status`               | Status/quick actions from the status bar.                  |
 
 `Run File` scans `*`, `src/*` and `scripts/*`, excluding `node_modules`, `.git`, `_git`,
 `.ide-build` and `dist`, and shows up to 500 candidates.

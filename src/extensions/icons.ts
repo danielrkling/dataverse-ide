@@ -7,6 +7,8 @@
  * with `registerFileUrl()`, which maps it to the served URL.
  */
 
+import { registerFileUrlOnce } from "./shared/fileUrls.js";
+
 const EXTENSION_ICON_FILES: Record<string, string> = {
   git: "git.svg",
   dataverse: "dataverse.svg",
@@ -57,6 +59,6 @@ export function registerExtensionIcon(id: string, registerFileUrl: RegisterIconF
   const url = extensionIconUrl(id);
 
   if (path != null && url != null) {
-    registerFileUrl(path, url);
+    registerFileUrlOnce(registerFileUrl, path, url);
   }
 }

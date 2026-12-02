@@ -227,7 +227,13 @@ export function rewriteDynamicImports(code: string): string {
   return output;
 }
 
-export async function transpileModule(path: string, source: string): Promise<string> {
+export type TranspiledModule = {
+  code: string;
+  /** esbuild source map for workspace files; undefined for dependencies. */
+  map?: unknown;
+};
+
+export async function transpileModule(path: string, source: string): Promise<TranspiledModule> {
   let code = source;
 
   if (code.startsWith("#!")) {
@@ -241,6 +247,12 @@ export async function transpileModule(path: string, source: string): Promise<str
     filename: path,
     source: code,
     format: "cjs",
+    /*
+     * Source maps for workspace files make runtime stack traces point at the
+     * original TypeScript/JSX. Dependency paths are skipped: they are usually
+     * plain JS, and mapping every package would slow runs and grow memory.
+     */
+    sourcemap: !path.includes("node_modules/"),
     define: {
       "import.meta": "__importMeta",
     },
@@ -255,7 +267,10 @@ export async function transpileModule(path: string, source: string): Promise<str
     },
   });
 
-  return result.code;
+  return {
+    code: result.code,
+    map: result.map,
+  };
 }
 
 export function collectModuleSpecifiers(code: string): string[] {
