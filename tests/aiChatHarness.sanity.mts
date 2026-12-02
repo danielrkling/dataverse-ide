@@ -120,6 +120,24 @@ assert.ok(
   ),
 );
 
+// The card must appear when the call starts, before its arguments finish and
+// long before the result arrives.
+const startIndex = events.findIndex(
+  (event) => event.type === "tool-start" && event.call.id === "call-1",
+);
+const endIndex = events.findIndex(
+  (event) => event.type === "tool-end" && event.call.id === "call-1",
+);
+assert.ok(startIndex >= 0 && endIndex > startIndex);
+assert.ok(
+  events.some(
+    (event) =>
+      event.type === "tool-update" &&
+      event.call.id === "call-1" &&
+      event.call.function.arguments.includes("src/index.ts"),
+  ),
+);
+
 // Some OpenAI-compatible gateways leave the finish reason stuck at
 // "tool_calls" after the final text. Final text after the last tool result
 // must win over that stale reason.
@@ -205,6 +223,69 @@ const chunkVariant = await runAgent({
 
 assert.equal(chunkVariant.incomplete, undefined);
 assert.ok(chunkEvents.some((event) => event.type === "delta" && event.text === "Variant answer."));
+assert.ok(chunkEvents.some((event) => event.type === "tool-start" && event.call.id === "c1"));
 assert.ok(chunkEvents.some((event) => event.type === "tool-end" && event.call.id === "c1"));
+
+// Repeating the same call is a stuck loop, not progress: stop before the third
+// execution instead of burning the whole step budget.
+const repeatEvents: AgentEvent[] = [];
+const repeated = await runAgent({
+  settings: {
+    baseUrl: "https://example.test/v1",
+    apiVersion: "",
+    proxyUrl: "",
+    model: "test-model",
+    systemPrompt: "You are a test agent.",
+    maxTokens: 128,
+    maxContextTokens: 32000,
+    maxRunTokens: 300000,
+    dailyTokenBudget: 5000000,
+    tokensPerMinute: 500000,
+    requestsPerMinute: 120,
+    temperature: 0,
+    enableWorkspaceTools: true,
+    maxAgentSteps: 20,
+  },
+  apiKey: "test-key",
+  sessionId: "session-4",
+  turns: [],
+  prompt: "Read a.ts",
+  tools: [{ name: "read_file", description: "Read a file" } as never],
+  signal: new AbortController().signal,
+  onEvent: (event) => repeatEvents.push(event),
+  runChat: () =>
+    (async function* () {
+      for (let index = 0; index < 5; index += 1) {
+        const args = '{"path":"a.ts","startLine":1,"endLine":50}';
+
+        yield {
+          type: "TOOL_CALL_START",
+          toolCallId: `r${index}`,
+          toolCallName: "read_file",
+        } as never;
+        yield { type: "TOOL_CALL_ARGS", toolCallId: `r${index}`, delta: args } as never;
+        yield { type: "TOOL_CALL_END", toolCallId: `r${index}`, args } as never;
+        yield {
+          type: "TOOL_CALL_RESULT",
+          toolCallId: `r${index}`,
+          content: '{"ok":true}',
+        } as never;
+      }
+
+      yield {
+        type: "RUN_FINISHED",
+        threadId: "session-4",
+        runId: "run-4",
+        finishReason: "tool_calls",
+      } as never;
+    })(),
+});
+
+assert.ok(repeated.incomplete?.includes("repeating the same tool call"));
+assert.equal(
+  repeatEvents.filter((event) => event.type === "tool-end").length,
+  2,
+  "the third identical call must not execute",
+);
 
 console.log("aiChatHarness sanity checks passed.");

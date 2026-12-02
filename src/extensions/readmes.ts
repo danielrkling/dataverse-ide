@@ -7,6 +7,7 @@ import gitlab from "./gitlab/README.md?raw";
 import html from "./html/README.md?raw";
 import nodeRuntime from "./node-runtime/README.md?raw";
 import npm from "./npm/README.md?raw";
+import patch from "./patch/README.md?raw";
 import tailwind from "./tailwind/README.md?raw";
 import terminal from "./terminal/README.md?raw";
 import vsix from "./vsix/README.md?raw";
@@ -31,6 +32,7 @@ export const extensionReadmes: Record<string, string> = {
   gitlab,
   tailwind,
   flatten,
+  patch,
   welcome,
   "ai-chat": aiChat,
   vsix,

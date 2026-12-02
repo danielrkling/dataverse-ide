@@ -462,6 +462,65 @@ const CHAT_CSS = `
 }
 .di-chat-stop:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.3)); }
 .di-chat-stop[hidden] { display: none; }
+/* Scrollbars: match the IDE's thin overlay scrollbars instead of the browser default. */
+@supports (-moz-appearance: none) {
+  .di-chat-transcript,
+  .di-chat-history,
+  .di-chat-input,
+  .di-chat-tool pre,
+  .di-chat-markdown pre {
+    scrollbar-width: thin;
+    scrollbar-color: var(--vscode-scrollbarSlider-background, rgba(128,128,128,.45)) transparent;
+  }
+}
+.di-chat-transcript::-webkit-scrollbar,
+.di-chat-history::-webkit-scrollbar,
+.di-chat-input::-webkit-scrollbar,
+.di-chat-tool pre::-webkit-scrollbar,
+.di-chat-markdown pre::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.di-chat-transcript::-webkit-scrollbar-track,
+.di-chat-history::-webkit-scrollbar-track,
+.di-chat-input::-webkit-scrollbar-track,
+.di-chat-tool pre::-webkit-scrollbar-track,
+.di-chat-markdown pre::-webkit-scrollbar-track {
+  background: transparent;
+}
+.di-chat-transcript::-webkit-scrollbar-thumb,
+.di-chat-history::-webkit-scrollbar-thumb,
+.di-chat-input::-webkit-scrollbar-thumb,
+.di-chat-tool pre::-webkit-scrollbar-thumb,
+.di-chat-markdown pre::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background, rgba(128,128,128,.45));
+  border: 2px solid transparent;
+  border-radius: 5px;
+  background-clip: padding-box;
+}
+.di-chat-transcript::-webkit-scrollbar-thumb:hover,
+.di-chat-history::-webkit-scrollbar-thumb:hover,
+.di-chat-input::-webkit-scrollbar-thumb:hover,
+.di-chat-tool pre::-webkit-scrollbar-thumb:hover,
+.di-chat-markdown pre::-webkit-scrollbar-thumb:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground, rgba(128,128,128,.6));
+  background-clip: padding-box;
+}
+.di-chat-transcript::-webkit-scrollbar-thumb:active,
+.di-chat-history::-webkit-scrollbar-thumb:active,
+.di-chat-input::-webkit-scrollbar-thumb:active,
+.di-chat-tool pre::-webkit-scrollbar-thumb:active,
+.di-chat-markdown pre::-webkit-scrollbar-thumb:active {
+  background: var(--vscode-scrollbarSlider-activeBackground, rgba(128,128,128,.8));
+  background-clip: padding-box;
+}
+.di-chat-transcript::-webkit-scrollbar-corner,
+.di-chat-history::-webkit-scrollbar-corner,
+.di-chat-input::-webkit-scrollbar-corner,
+.di-chat-tool pre::-webkit-scrollbar-corner,
+.di-chat-markdown pre::-webkit-scrollbar-corner {
+  background: transparent;
+}
 `;
 
 function ensureStyles(): void {
@@ -730,6 +789,10 @@ export class ChatSurface {
         this.updateDelta(event.messageId, event.content);
         break;
 
+      case "tool":
+        this.applyToolEvent(event.messageId, event.call);
+        break;
+
       case "status":
         this.applyStatus(event.status);
         break;
@@ -739,6 +802,15 @@ export class ChatSurface {
   private renderAll(): void {
     const { session, history } = this.options.controller.getState();
     const scroll = this.isNearBottom();
+    const openToolCards = new Set<string>();
+
+    for (const view of this.messageViews.values()) {
+      for (const [id, card] of view.toolCards) {
+        if (card instanceof HTMLDetailsElement && card.open) {
+          openToolCards.add(id);
+        }
+      }
+    }
 
     for (const timer of this.renderTimers.values()) {
       window.clearTimeout(timer);
@@ -756,7 +828,15 @@ export class ChatSurface {
       this.transcript.append(this.createEmptyState());
     } else {
       for (const message of session.messages) {
-        this.transcript.append(this.createMessageView(message).root);
+        const view = this.createMessageView(message);
+
+        for (const [id, card] of view.toolCards) {
+          if (openToolCards.has(id) && card instanceof HTMLDetailsElement) {
+            card.open = true;
+          }
+        }
+
+        this.transcript.append(view.root);
       }
     }
 
@@ -880,20 +960,63 @@ export class ChatSurface {
     return view;
   }
 
+  private applyToolEvent(messageId: string, call: StoredToolCall): void {
+    const view = this.messageViews.get(messageId);
+
+    if (view == null) {
+      this.renderAll();
+      return;
+    }
+
+    const nearBottom = this.isNearBottom();
+    let card = view.toolCards.get(call.id);
+
+    if (card == null) {
+      card = this.createToolCard(call);
+      this.ensureToolsContainer(view).append(card);
+      view.toolCards.set(call.id, card);
+    } else {
+      this.updateToolCard(card, call);
+    }
+
+    if (nearBottom) {
+      this.scrollToBottom();
+    }
+  }
+
+  private ensureToolsContainer(view: MessageView): HTMLElement {
+    if (view.tools != null) {
+      return view.tools;
+    }
+
+    const tools = document.createElement("div");
+    tools.className = "di-chat-tool-list";
+    view.tools = tools;
+
+    /* Keep any error/note row below the tool list. */
+    const anchor = view.error ?? view.note;
+
+    if (anchor != null && anchor.parentElement === view.root) {
+      view.root.insertBefore(tools, anchor);
+    } else {
+      view.root.append(tools);
+    }
+
+    return tools;
+  }
+
   private createToolCard(call: StoredToolCall): HTMLElement {
     const details = document.createElement("details");
     details.className = "di-chat-tool";
-    details.dataset.status = call.status;
+    details.dataset.callId = call.id;
 
     const summary = document.createElement("summary");
 
     const name = document.createElement("span");
     name.className = "di-chat-tool-name";
-    name.textContent = call.name;
 
     const outcome = document.createElement("span");
     outcome.className = "di-chat-tool-summary";
-    outcome.textContent = call.summary ?? (call.status === "running" ? "running…" : "");
 
     summary.append(name, outcome);
 
@@ -904,22 +1027,52 @@ export class ChatSurface {
     argsLabel.className = "di-chat-tool-label";
     argsLabel.textContent = "Arguments";
     const args = document.createElement("pre");
-    args.textContent = prettyArguments(call.arguments);
+    args.className = "di-chat-tool-args";
 
-    body.append(argsLabel, args);
+    const resultLabel = document.createElement("div");
+    resultLabel.className = "di-chat-tool-label di-chat-tool-result-label";
+    const result = document.createElement("pre");
+    result.className = "di-chat-tool-result";
 
-    if (call.result != null) {
-      const resultLabel = document.createElement("div");
-      resultLabel.className = "di-chat-tool-label";
-      resultLabel.textContent = call.status === "error" ? "Error" : "Result";
-      const result = document.createElement("pre");
-      result.textContent = call.result;
-      body.append(resultLabel, result);
-    }
-
+    body.append(argsLabel, args, resultLabel, result);
     details.append(summary, body);
 
+    this.updateToolCard(details, call);
+
     return details;
+  }
+
+  private updateToolCard(card: HTMLElement, call: StoredToolCall): void {
+    card.dataset.status = call.status;
+
+    const name = card.querySelector<HTMLElement>(".di-chat-tool-name");
+    const summary = card.querySelector<HTMLElement>(".di-chat-tool-summary");
+    const args = card.querySelector<HTMLElement>(".di-chat-tool-args");
+    const resultLabel = card.querySelector<HTMLElement>(".di-chat-tool-result-label");
+    const result = card.querySelector<HTMLElement>(".di-chat-tool-result");
+
+    if (name != null) {
+      name.textContent = call.name;
+    }
+
+    if (summary != null) {
+      summary.textContent = call.summary ?? (call.status === "running" ? "running…" : "");
+    }
+
+    if (args != null) {
+      args.textContent = prettyArguments(call.arguments);
+    }
+
+    if (resultLabel != null && result != null) {
+      const visible = call.result != null;
+      resultLabel.hidden = !visible;
+      result.hidden = !visible;
+
+      if (visible) {
+        resultLabel.textContent = call.status === "error" ? "Error" : "Result";
+        result.textContent = call.result ?? "";
+      }
+    }
   }
 
   private renderMessageContent(view: MessageView, content: string): void {

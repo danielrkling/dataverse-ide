@@ -1,5 +1,6 @@
 import type * as vscodeType from "vscode";
 
+import type { OpenAiToolCall } from "./client.js";
 import { runAgent, type AgentEvent } from "./harness.js";
 import {
   MAX_HISTORY_CHARACTERS,
@@ -313,31 +314,52 @@ export class ChatController {
         break;
 
       case "tool-start": {
-        const call: StoredToolCall = {
-          id: event.call.id,
-          name: event.call.function.name,
-          arguments: clip(event.call.function.arguments, MAX_STORED_TOOL_ARGUMENTS),
-          status: "running",
-        };
+        const call = this.upsertToolCall(message, event.call);
+        this.emit({ type: "tool", messageId: message.id, call });
+        break;
+      }
 
-        message.toolCalls = [...(message.toolCalls ?? []), call];
-        this.emit({ type: "session" });
+      case "tool-update": {
+        const call = this.upsertToolCall(message, event.call);
+        this.emit({ type: "tool", messageId: message.id, call });
         break;
       }
 
       case "tool-end": {
-        const call = message.toolCalls?.find((entry) => entry.id === event.call.id);
-
-        if (call != null) {
-          call.result = clip(event.result.content, MAX_STORED_TOOL_RESULT);
-          call.summary = event.result.summary;
-          call.status = event.result.declined ? "declined" : event.result.ok ? "ok" : "error";
-        }
-
-        this.emit({ type: "session" });
+        const call = this.upsertToolCall(message, event.call);
+        call.result = clip(event.result.content, MAX_STORED_TOOL_RESULT);
+        call.summary = event.result.summary;
+        call.status = event.result.declined ? "declined" : event.result.ok ? "ok" : "error";
+        this.emit({ type: "tool", messageId: message.id, call });
         break;
       }
     }
+  }
+
+  private upsertToolCall(message: ChatMessage, incoming: OpenAiToolCall): StoredToolCall {
+    const existing = message.toolCalls?.find((entry) => entry.id === incoming.id);
+    const argumentsText = clip(incoming.function.arguments, MAX_STORED_TOOL_ARGUMENTS);
+
+    if (existing != null) {
+      if (incoming.function.name.length > 0) {
+        existing.name = incoming.function.name;
+      }
+
+      existing.arguments = argumentsText;
+
+      return existing;
+    }
+
+    const call: StoredToolCall = {
+      id: incoming.id,
+      name: incoming.function.name,
+      arguments: argumentsText,
+      status: "running",
+    };
+
+    message.toolCalls = [...(message.toolCalls ?? []), call];
+
+    return call;
   }
 
   private historyTurns(end: number): HistoryTurn[] {

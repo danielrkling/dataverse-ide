@@ -121,9 +121,9 @@ export function readAiChatSettings(
       Math.round(numberSetting(config, "requestsPerMinute", DEFAULT_REQUESTS_PER_MINUTE)),
     ),
     enableWorkspaceTools: config.get<boolean>("enableWorkspaceTools", true),
-    maxAgentSteps: Math.min(
-      60,
-      Math.max(1, Math.round(numberSetting(config, "maxAgentSteps", DEFAULT_MAX_AGENT_STEPS))),
+    maxAgentSteps: Math.max(
+      1,
+      Math.round(numberSetting(config, "maxAgentSteps", DEFAULT_MAX_AGENT_STEPS)),
     ),
     confirmWrites: config.get<boolean>("confirmWrites", true),
   };

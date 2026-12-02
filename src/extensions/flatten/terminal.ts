@@ -3,24 +3,29 @@
  *
  * Selected paths are converted to workspace URIs and handed to the same
  * command the explorer context menu uses. With no paths (or `--configured`)
- * the configured include list from settings is used.
+ * the default configured sources are used; `--config <name>` runs a named
+ * configuration from settings.
  */
 
 import type * as vscodeType from "vscode";
 
 import type { CommandContext, ExecResult } from "just-bash";
 
+import { CONFIG_SECTION } from "./config.js";
+
 import { registerTerminalCommand, type TerminalCommandDisposable } from "../terminal/registry.js";
 import { workspaceUriForShellPath } from "../terminal/workspaceUri.js";
 
-const HELP = `usage: flatten [path...]
+const HELP = `usage: flatten [path...] [options]
 
-Combine files into a markdown bundle written to the workspace root.
+Combine files into a markdown bundle written to the workspace.
 
-  flatten                 use dataverseIde.flatten.include
-  flatten <path...>       combine the given files or folders
-  flatten --configured    use dataverseIde.flatten.include
-  flatten --help          show this help
+  flatten                   use the default configured files
+  flatten <path...>         combine the given files or folders
+  flatten --configured      use the default configuration from settings
+  flatten --config <name>   use a named configuration
+  flatten --list            list named configurations
+  flatten --help            show this help
 `;
 
 function ok(stdout = ""): ExecResult {
@@ -37,6 +42,45 @@ function result(fileName: string | undefined): ExecResult {
     : ok(`flatten: wrote ${fileName}.\n`);
 }
 
+function configurationNames(vscode: typeof vscodeType, rootUri: vscodeType.Uri): string[] {
+  const raw = vscode.workspace
+    .getConfiguration(CONFIG_SECTION, rootUri)
+    .get<unknown>("configurations", {});
+
+  if (typeof raw !== "object" || raw == null || Array.isArray(raw)) {
+    return [];
+  }
+
+  return [
+    ...new Set(
+      Object.keys(raw)
+        .map((name) => name.trim())
+        .filter((name) => name !== ""),
+    ),
+  ];
+}
+
+function listConfigurations(vscode: typeof vscodeType, rootUri: vscodeType.Uri): ExecResult {
+  const config = vscode.workspace.getConfiguration(CONFIG_SECTION, rootUri);
+  const names = configurationNames(vscode, rootUri);
+  const defaultName = config.get<unknown>("defaultConfiguration", "");
+  const lines = ["flatten: configurations:"];
+
+  if (names.length === 0) {
+    lines.push("  (none; using top-level dataverseIde.flatten.* settings)");
+  } else {
+    for (const name of names) {
+      lines.push(`  ${name}`);
+    }
+  }
+
+  if (typeof defaultName === "string" && defaultName.trim() !== "") {
+    lines.push(`default: ${defaultName.trim()}`);
+  }
+
+  return ok(`${lines.join("\n")}\n`);
+}
+
 export function registerFlattenTerminalCommands(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
@@ -51,20 +95,69 @@ export function registerFlattenTerminalCommands(
           return ok(HELP);
         }
 
-        const configured = args.some((arg) => arg === "--configured" || arg === "-c");
-        const unknownFlag = args.find(
-          (arg) => arg.startsWith("-") && arg !== "--configured" && arg !== "-c" && arg !== "--",
-        );
+        let configured = false;
+        let list = false;
+        let configName: string | undefined;
+        const paths: string[] = [];
 
-        if (unknownFlag != null) {
-          return error(`unknown option "${unknownFlag}". Try \`flatten --help\`.`);
+        for (let index = 0; index < args.length; index++) {
+          const arg = args[index];
+
+          if (arg === "--configured" || arg === "-c") {
+            configured = true;
+            continue;
+          }
+
+          if (arg === "--list" || arg === "-l") {
+            list = true;
+            continue;
+          }
+
+          if (arg === "--config") {
+            const value = args[index + 1];
+
+            if (value == null || value.startsWith("-")) {
+              return error("--config requires a configuration name.");
+            }
+
+            configName = value;
+            index++;
+            continue;
+          }
+
+          if (arg.startsWith("--config=")) {
+            const value = arg.slice("--config=".length);
+
+            if (value.trim() === "") {
+              return error("--config requires a configuration name.");
+            }
+
+            configName = value.trim();
+            continue;
+          }
+
+          if (arg === "--") {
+            paths.push(...args.slice(index + 1));
+            break;
+          }
+
+          if (arg.startsWith("-")) {
+            return error(`unknown option "${arg}". Try \`flatten --help\`.`);
+          }
+
+          paths.push(arg);
         }
 
-        const paths = args.filter((arg) => !arg.startsWith("-"));
+        if (list) {
+          return listConfigurations(vscode, rootUri);
+        }
 
-        if (configured || paths.length === 0) {
+        if (configName != null || configured || paths.length === 0) {
           const fileName = await vscode.commands.executeCommand<string>(
             "dataverseIde.flatten.configured",
+            configName != null
+              ? { configuration: configName, interactive: false }
+              : { interactive: false },
           );
 
           return result(fileName);

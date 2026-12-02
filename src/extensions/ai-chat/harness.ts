@@ -59,6 +59,7 @@ export type AgentEvent =
   | { type: "status"; text: string }
   | { type: "delta"; text: string }
   | { type: "tool-start"; call: OpenAiToolCall }
+  | { type: "tool-update"; call: OpenAiToolCall }
   | { type: "tool-end"; call: OpenAiToolCall; result: ToolResult };
 
 export type AgentChatOptions = {
@@ -128,6 +129,40 @@ function baseMessages(options: AgentRunnerOptions): ModelMessage[] {
   messages.push({ role: "user", content: options.prompt });
 
   return messages;
+}
+
+/* Allow one repeat; the third identical call means the agent is stuck. */
+const REPEAT_CALL_LIMIT = 2;
+const MUTATION_TOOL = /^(write_file|edit_file|apply_patch|delete_file|move_file|create_directory)$/;
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stableValue);
+  }
+
+  if (value != null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, stableValue(entry)]),
+    );
+  }
+
+  return value;
+}
+
+/** Identity of a tool call, independent of JSON key order and whitespace. */
+function toolCallSignature(call: OpenAiToolCall): string {
+  const raw = call.function.arguments.trim();
+  let args = raw;
+
+  try {
+    args = JSON.stringify(stableValue(JSON.parse(raw)));
+  } catch {
+    // Keep the raw text when the arguments are not complete JSON.
+  }
+
+  return `${call.function.name}(${args})`;
 }
 
 function normalizeBaseUrl(
@@ -293,7 +328,10 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
       withCompaction({
         maxTokens: maxContextTokens,
         strategy: composeStrategies(
-          clearToolResults({ keepRecentToolResults: 2 }),
+          clearToolResults({
+            keepRecentToolResults: 3,
+            stub: "[tool result cleared to save context — do not repeat this exact call]",
+          }),
           evictOldest({ keepRecentTokens: Math.max(4000, Math.floor(maxContextTokens * 0.5)) }),
         ),
       }),
@@ -306,6 +344,7 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
     options.runChat ?? ((request) => defaultChatStream(request, options.settings.proxyUrl));
   const toolCalls = new Map<string, OpenAiToolCall>();
   const startedToolCalls = new Set<string>();
+  const lastToolUpdateAt = new Map<string, number>();
   let currentToolCallId: string | undefined;
   let currentMessageId: string | undefined;
   let wroteText = false;
@@ -315,6 +354,9 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
   let loopStopped = false;
   let sawToolCalls = false;
   let textSinceLastToolResult = false;
+  const repeatCounts = new Map<string, number>();
+  const countedToolCalls = new Set<string>();
+  let stoppedForRepeat: string | undefined;
 
   const appendText = (delta: string, messageId?: string) => {
     if (delta.length === 0) {
@@ -345,7 +387,51 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
 
     startedToolCalls.add(call.id);
     options.onEvent({ type: "tool-start", call });
-    options.onEvent({ type: "status", text: `Running ${call.function.name}…` });
+  };
+
+  const updateTool = (call: OpenAiToolCall, force = false) => {
+    const now = Date.now();
+    const last = lastToolUpdateAt.get(call.id) ?? 0;
+
+    // Argument chunks can be frequent (long patches); throttle DOM updates but
+    // always flush the final state.
+    if (!force && now - last < 80) {
+      return;
+    }
+
+    lastToolUpdateAt.set(call.id, now);
+    options.onEvent({ type: "tool-update", call });
+  };
+
+  /* Returns true when this call is the one that proves the loop is stuck. */
+  const countToolCall = (call: OpenAiToolCall): boolean => {
+    if (countedToolCalls.has(call.id)) {
+      return false;
+    }
+
+    countedToolCalls.add(call.id);
+
+    if (MUTATION_TOOL.test(call.function.name)) {
+      // A write can legitimately change the result of an earlier read.
+      repeatCounts.clear();
+      return false;
+    }
+
+    const signature = toolCallSignature(call);
+    const count = (repeatCounts.get(signature) ?? 0) + 1;
+
+    repeatCounts.set(signature, count);
+
+    if (count <= REPEAT_CALL_LIMIT) {
+      return false;
+    }
+
+    stoppedForRepeat = signature;
+    options.onLog?.(
+      `[ai-chat] Repeated tool call ${count} times; stopping: ${signature.slice(0, 200)}`,
+    );
+
+    return true;
   };
 
   options.onEvent({ type: "status", text: "Thinking…" });
@@ -381,11 +467,15 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
         case "TOOL_CALL_START": {
           sawToolCalls = true;
           currentToolCallId = chunk.toolCallId;
-          toolCalls.set(chunk.toolCallId, {
+          const call: OpenAiToolCall = {
             id: chunk.toolCallId,
             type: "function",
             function: { name: chunk.toolCallName, arguments: "" },
-          });
+          };
+          toolCalls.set(chunk.toolCallId, call);
+          // Show the card as soon as the model starts the call, not when it
+          // finishes streaming arguments.
+          ensureToolStarted(call);
           options.onEvent({ type: "status", text: `Calling ${chunk.toolCallName}…` });
           break;
         }
@@ -395,6 +485,7 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
 
           if (call != null) {
             call.function.arguments += chunk.delta;
+            updateTool(call);
           }
           break;
         }
@@ -421,11 +512,13 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
               function: { name: chunk.toolCallName, arguments: "" },
             };
             toolCalls.set(id, call);
+            ensureToolStarted(call);
             options.onEvent({ type: "status", text: `Calling ${call.function.name}…` });
           }
 
           if (chunk.delta != null && chunk.delta.length > 0) {
             call.function.arguments += chunk.delta;
+            updateTool(call);
           }
           break;
         }
@@ -448,7 +541,13 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
             call.function.arguments = JSON.stringify(chunk.input);
           }
 
+          if (countToolCall(call)) {
+            break;
+          }
+
           ensureToolStarted(call);
+          updateTool(call, true);
+          options.onEvent({ type: "status", text: `Running ${call.function.name}…` });
           break;
         }
 
@@ -467,6 +566,7 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
             call,
             result: toToolResult(String(chunk.content ?? ""), call),
           });
+          countToolCall(call);
           textSinceLastToolResult = false;
           options.onEvent({ type: "status", text: "Thinking…" });
           break;
@@ -499,6 +599,14 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
         default:
           break;
       }
+
+      if (stoppedForRepeat != null) {
+        break;
+      }
+    }
+  } catch (error) {
+    if (stoppedForRepeat == null) {
+      throw error;
     }
   } finally {
     options.signal.removeEventListener("abort", onAbort);
@@ -506,6 +614,17 @@ export async function runAgent(options: AgentRunnerOptions): Promise<AgentRunRes
 
   if (options.signal.aborted) {
     return {};
+  }
+
+  if (stoppedForRepeat != null) {
+    const incomplete =
+      `Stopped after repeating the same tool call ${REPEAT_CALL_LIMIT + 1} times: ` +
+      `${stoppedForRepeat.slice(0, 200)}. The agent was re-reading the same data instead ` +
+      "of answering; try a narrower request, or raise the repeat limit if this is intentional.";
+
+    options.onLog?.(`[ai-chat] Incomplete: ${incomplete}`);
+
+    return { incomplete };
   }
 
   if (finishReason === "length" || (sawToolCalls && !textSinceLastToolResult)) {

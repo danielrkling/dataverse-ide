@@ -51,6 +51,7 @@ export const extensionModules: Record<string, () => Promise<{ default: IdeExtens
   gitlab: () => import("./gitlab/extension.js"),
   tailwind: () => import("./tailwind/extension.js"),
   flatten: () => import("./flatten/extension.js"),
+  patch: () => import("./patch/extension.js"),
   welcome: () => import("./welcome/extension.js"),
   markdown: () => import("./markdown/extension.js"),
   "ai-chat": () => import("./ai-chat/extension.js"),
@@ -130,6 +131,12 @@ export const extensionManifests: Record<string, ExtensionManifestIdentity> = {
     name: "dataverse-ide-flatten",
     displayName: "Dataverse IDE Flatten",
     description: "Combine selected files into a single markdown document.",
+  },
+  patch: {
+    publisher: "dataverse-ide",
+    name: "dataverse-ide-patch",
+    displayName: "Dataverse IDE Patch",
+    description: "Apply targeted edits pasted from an external chat to workspace files.",
   },
   welcome: {
     publisher: "dataverse-ide",

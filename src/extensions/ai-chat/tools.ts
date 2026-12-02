@@ -56,6 +56,17 @@ const SEARCH_SKIP_DIRECTORIES = new Set([
   ".cache",
 ]);
 
+/** An explicit path inside node_modules/dist/etc. should be searched, not skipped. */
+function targetsIgnoredDirectory(path: string | undefined): boolean {
+  const first = path
+    ?.trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .find((part) => part.length > 0);
+
+  return first != null && SEARCH_SKIP_DIRECTORIES.has(first.toLowerCase());
+}
+
 const SEARCH_MAX_FILES = 4000;
 const SEARCH_MAX_RESULTS = 500;
 const SEARCH_MAX_PATH_MATCHES = 100;
@@ -370,15 +381,21 @@ export const WORKSPACE_TOOL_PROMPT =
   "You can inspect and modify the current workspace using tools: read_file, read_files, " +
   "write_file, edit_file, apply_patch, list_directory, create_directory, delete_file, move_file, " +
   "get_file_info, find_files, search_files, and open_file. All paths are relative to the workspace " +
-  "root. Use read_file with startLine/endLine to inspect a large file without reading all of it, " +
-  "and read_files when you need several files. Prefer edit_file for small changes and apply_patch " +
-  "for multi-hunk edits; use write_file only for new files or full rewrites. Use find_files for " +
-  "filenames or glob patterns, and search_files for file contents. Use list_directory, find_files, " +
-  "search_files, and read_file before writing, and never attempt to access paths outside the " +
-  "workspace. Batch independent reads with read_files, avoid reading the same file twice, and " +
-  "read only the matching line ranges after a search. After each tool result, either call another " +
-  "tool or give the final answer; do not end the turn after a tool call. After using tools, " +
-  "summarize what changed.";
+  "root. Before reading a large file, use search_files with path set to that file and read only " +
+  "the matching lines. If read_file reports truncated or gives nextStartLine, continue from that " +
+  "line and never request the same range again. Use read_file with startLine/endLine to inspect a " +
+  "large file without reading all of it, and read_files when you need several files. Set " +
+  "isRegex: true when a query contains |, *, or other regular-expression syntax. To inspect an " +
+  "installed dependency, pass path: node_modules/<package>; an explicit path inside node_modules " +
+  "is searched even though it is normally ignored. Prefer edit_file " +
+  "for small changes and apply_patch for multi-hunk edits; use write_file only for new files or " +
+  "full rewrites. Use find_files for filenames or glob patterns, and search_files for file " +
+  "contents. Use list_directory, find_files, search_files, and read_file before writing, and never " +
+  "attempt to access paths outside the workspace. Batch independent reads with read_files and " +
+  "avoid reading the same file twice. Never repeat an identical tool call: if a result did not " +
+  "help, change the arguments, search instead, or answer with what you have. After each tool " +
+  "result, either call another tool or give the final answer; do not end the turn after a tool " +
+  "call. After using tools, summarize what changed.";
 
 function workspaceToolUri(
   vscode: typeof vscodeType,
@@ -535,17 +552,21 @@ function selectLines(
 function clipTextToTokens(
   text: string,
   maxTokens: number,
-): { text: string; tokens: number; truncated: boolean } {
+): { text: string; tokens: number; truncated: boolean; lines: number } {
   const tokens = estimateTokenCount(text);
+  const countLines = (value: string) => (value.length === 0 ? 0 : value.split(/\r?\n/).length);
 
   if (tokens <= maxTokens) {
-    return { text, tokens, truncated: false };
+    return { text, tokens, truncated: false, lines: countLines(text) };
   }
 
+  const clipped = sliceByTokens(text, 0, maxTokens);
+
   return {
-    text: `${sliceByTokens(text, 0, maxTokens)}\n… (truncated)`,
+    text: `${clipped}\n… (truncated)`,
     tokens: maxTokens,
     truncated: true,
+    lines: countLines(clipped),
   };
 }
 
@@ -909,15 +930,27 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
         const content = await readTextFile(vscode, target.uri, target.path);
         const selected = selectLines(content, args.startLine, args.endLine);
         const clipped = clipTextToTokens(selected.content, READ_FILE_MAX_TOKENS);
+        const includedEnd = clipped.truncated
+          ? selected.startLine + Math.max(0, clipped.lines - 1)
+          : selected.endLine;
+        const nextStartLine = includedEnd < selected.totalLines ? includedEnd + 1 : undefined;
+        const notes = [
+          clipped.truncated ? "truncated" : "",
+          nextStartLine != null ? `continue at line ${nextStartLine}` : "",
+        ]
+          .filter((note) => note.length > 0)
+          .join(", ");
 
         return success(
-          `Read ${target.path} (lines ${selected.startLine}-${selected.endLine} of ${selected.totalLines})` +
-            (clipped.truncated ? ", truncated" : ""),
+          `Read ${target.path} (lines ${selected.startLine}-${includedEnd} of ${selected.totalLines})` +
+            (notes.length > 0 ? ` — ${notes}` : ""),
           {
             path: target.path,
             content: clipped.text,
             startLine: selected.startLine,
-            endLine: selected.endLine,
+            endLine: includedEnd,
+            requestedEndLine: selected.endLine,
+            nextStartLine,
             totalLines: selected.totalLines,
             truncated: clipped.truncated,
             tokens: clipped.tokens,
@@ -945,6 +978,11 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
                 const content = await readTextFile(vscode, target.uri, target.path);
                 const selected = selectLines(content, args.startLine, args.endLine);
                 const clipped = clipTextToTokens(selected.content, READ_FILE_MAX_TOKENS);
+                const includedEnd = clipped.truncated
+                  ? selected.startLine + Math.max(0, clipped.lines - 1)
+                  : selected.endLine;
+                const nextStartLine =
+                  includedEnd < selected.totalLines ? includedEnd + 1 : undefined;
 
                 return {
                   ok: true as const,
@@ -952,7 +990,9 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
                     path: target.path,
                     content: clipped.text,
                     startLine: selected.startLine,
-                    endLine: selected.endLine,
+                    endLine: includedEnd,
+                    requestedEndLine: selected.endLine,
+                    nextStartLine,
                     totalLines: selected.totalLines,
                     truncated: clipped.truncated,
                     tokens: clipped.tokens,
@@ -973,6 +1013,8 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
           content: string;
           startLine: number;
           endLine: number;
+          requestedEndLine: number;
+          nextStartLine?: number;
           totalLines: number;
           truncated: boolean;
           tokens: number;
@@ -1304,7 +1346,7 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
           workspaceRootUri,
           rawPath == null || rawPath.trim().length === 0 ? "." : rawPath,
         );
-        const includeIgnored = args.includeIgnored ?? false;
+        const includeIgnored = args.includeIgnored ?? targetsIgnoredDirectory(rawPath);
         const requested = Math.round(args.maxResults ?? 100);
         const maxResults = Math.min(FIND_MAX_RESULTS, Math.max(1, requested));
         const matcher = includeIgnored
@@ -1365,7 +1407,7 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
           rawPath == null || rawPath.trim().length === 0 ? "." : rawPath,
         );
         const isRegex = args.isRegex ?? false;
-        const includeIgnored = args.includeIgnored ?? false;
+        const includeIgnored = args.includeIgnored ?? targetsIgnoredDirectory(rawPath);
         const requested = Math.round(args.maxResults ?? 100);
         const maxResults = Math.min(SEARCH_MAX_RESULTS, Math.max(1, requested));
         const matcher = includeIgnored
@@ -1381,10 +1423,15 @@ export function createWorkspaceTools(context: WorkspaceToolContext): AnyTool[] {
           matcher,
         );
         const trimmed = trimItemsByTokens(result.matches, SEARCH_MAX_TOKENS);
+        const literalLooksLikeRegex = !isRegex && /[|()[\]{}^$\\*+?]/.test(query);
+        const hint =
+          literalLooksLikeRegex && trimmed.items.length === 0 && result.pathMatches.length === 0
+            ? " If you meant a regular expression (for example alternation with |), set isRegex: true."
+            : "";
 
         return success(
           trimmed.items.length === 0 && result.pathMatches.length === 0
-            ? `No matches for “${query}”`
+            ? `No matches for “${query}”.${hint}`
             : `${trimmed.items.length} content match${
                 trimmed.items.length === 1 ? "" : "es"
               }, ${result.pathMatches.length} path match${

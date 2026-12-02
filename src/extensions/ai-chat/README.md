@@ -144,8 +144,12 @@ responses are non-streaming.
 
 Paths are relative to the workspace root and cannot escape it. **Confirm file
 writes** asks before a tool writes, edits, patches, moves, or deletes anything.
-**Max agent steps** bounds the model/tool loop (1–60). Tool cards in the
-transcript show the arguments and result for each call.
+**Max agent steps** bounds the model/tool loop (minimum 1, no fixed upper limit;
+the daily and per-minute guards stop runaway runs). Tool cards appear as each
+call starts, stream their arguments, and then show the result. If the agent
+repeats the exact same tool call a third time, the run stops with an explanation
+instead of burning the rest of the step budget. `read_file` also reports the
+actual clipped line range and a `nextStartLine` when more of the file remains.
 
 The tools operate on the IDE's mounted workspace (OPFS or File System Access),
 not on a Node `workspace/` directory. Tool results are clipped by token budget,

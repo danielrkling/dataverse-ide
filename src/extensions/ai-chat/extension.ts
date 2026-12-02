@@ -326,10 +326,11 @@ export default {
             type: "number",
             default: DEFAULT_MAX_AGENT_STEPS,
             minimum: 1,
-            maximum: 60,
             scope: "window",
             markdownDescription:
-              "Maximum model/tool turns per chat request when workspace tools are enabled (1-60).",
+              "Maximum model/tool turns per chat request when workspace tools are enabled. " +
+              "There is no fixed upper limit; the daily and per-minute token/request guards " +
+              '(and "Max run tokens") are what stop a run.',
           },
           [`${CONFIG_SECTION}.confirmWrites`]: {
             type: "boolean",

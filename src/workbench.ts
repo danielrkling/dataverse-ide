@@ -53,6 +53,7 @@ import outputLinkDetectionWorkerUrl from "@codingame/monaco-vscode-output-servic
 import { activateExtensions, registerExtensionPlaceholders } from "./extensions/registry.js";
 import { restoreInstalledVsixExtensions } from "./extensions/vsix/installer.js";
 import { registerConfigJsonSchemas } from "./extensions/shared/configJsonSchemas.js";
+import { registerTailwindCssData } from "./extensions/tailwind/cssData.js";
 import { CommandsRegistry } from "@codingame/monaco-vscode-api/vscode/vs/platform/commands/common/commands";
 
 import { workspaceDirectoryHandle } from "./workspace/fsProvider.js";
@@ -291,6 +292,16 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
    * which is what the Extensions view scans.
    */
   await restoreInstalledVsixExtensions();
+
+  /*
+   * Teach the built-in CSS language features about Tailwind's at-rules so
+   * @plugin/@theme/@apply do not trigger "Unknown at rule" warnings.
+   *
+   * This is a LocalWebWorker extension because the CSS language client runs
+   * in that host and only sees extensions assigned to it. Registering before
+   * initialize() also ensures the contribution is in the initial scan.
+   */
+  const tailwindCssDataDisposable = registerTailwindCssData();
 
   /*
    * User settings are stored in `vscodeUserData:/User/settings.json`. The
@@ -544,6 +555,7 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
     "beforeunload",
     () => {
       configSchemasDisposable.dispose();
+      tailwindCssDataDisposable.dispose();
       extensionManageGuard.dispose();
       extensionsDisposable.dispose();
     },

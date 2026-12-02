@@ -151,13 +151,17 @@ folder workspace is required, matching the Dataverse extension.
 ### `flatten`
 
 ```sh
-flatten                       # use dataverseIde.flatten.include
+flatten                       # use the default configured files
 flatten src/app.ts src/extensions
 flatten --configured
+flatten --config context
+flatten --list
 ```
 
-Paths resolve against the shell's current directory. The bundle is written to the
-workspace root and the command prints the file name.
+Paths resolve against the shell's current directory. The bundle is written below
+`dataverseIde.flatten.outputDirectory` (workspace root by default) and the command prints
+the output path. `--config` runs a named entry from
+`dataverseIde.flatten.configurations`; `--list` prints the available names.
 
 ## Adding commands
 

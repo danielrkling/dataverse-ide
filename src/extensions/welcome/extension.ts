@@ -384,7 +384,7 @@ const SECTIONS: WelcomeSection[] = [
       {
         title: "Flatten files",
         description:
-          "Right-click one or more files or folders in the explorer to combine their text into a numbered markdown bundle, or run the configured variant to collect paths from `dataverseIde.flatten.include` — handy as LLM context or for a quick review.",
+          "Right-click one or more files or folders in the explorer to combine their text into a numbered markdown bundle, or run a configured variant to collect paths from `dataverseIde.flatten.include` or a named `dataverseIde.flatten.configurations` entry — handy as LLM context or for a quick review.",
         icon: "files",
         readme: "flatten",
         actions: [
@@ -395,6 +395,27 @@ const SECTIONS: WelcomeSection[] = [
           {
             label: "Flatten Configured",
             command: "dataverseIde.flatten.configured",
+          },
+        ],
+      },
+      {
+        title: "Patch from chat",
+        description:
+          "Copy a chat reply and press `Ctrl+Alt+V` / `Cmd+Alt+V` to apply SEARCH/REPLACE blocks, unified diffs, Codex patches or full files. Failed blocks are copied back to the chat as a correction report, and the last apply is one undo away.",
+        icon: "diff",
+        readme: "patch",
+        actions: [
+          {
+            label: "Apply from Clipboard",
+            command: "dataverseIde.patch.applyClipboard",
+          },
+          {
+            label: "Copy Chat Instructions",
+            command: "dataverseIde.patch.copyPrompt",
+          },
+          {
+            label: "Apply from Editor",
+            command: "dataverseIde.patch.applyEditor",
           },
         ],
       },

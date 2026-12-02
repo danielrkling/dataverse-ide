@@ -4,6 +4,20 @@ import { contributeExtensionManifest } from "../api.js";
 
 import { createGlobMatcher, globBaseSegments, globStartsInside, isGlobPattern } from "./glob.js";
 
+import {
+  BASE_CONFIGURATION_KEY,
+  CONFIG_SECTION,
+  DEFAULT_CONFIGURED_NAME,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_SELECTION_EXTENSION,
+  listFlattenConfigurations,
+  normalizedPattern,
+  resolveOutputTarget,
+  type FlattenConfiguration,
+  type FlattenSettings,
+  type OutputTarget,
+} from "./config.js";
+
 import { ensureWorkspaceDirectory } from "../../workspace/workspaceFs.js";
 
 import { registerFlattenTerminalCommands } from "./terminal.js";
@@ -22,7 +36,6 @@ import type { ExtensionContext, IdeExtension } from "../api.js";
 const COMMAND_FLATTEN_SELECTED = "dataverseIde.flatten.selected";
 const COMMAND_FLATTEN_CONFIGURED = "dataverseIde.flatten.configured";
 
-const CONFIG_SECTION = "dataverseIde.flatten";
 const SETTING_NAME = "name";
 const SETTING_INCLUDE = "include";
 const SETTING_EXCLUDE = "exclude";
@@ -32,8 +45,10 @@ const SETTING_INCLUDE_HIDDEN = "includeHidden";
 const SETTING_HEADER = "header";
 const SETTING_LINE_NUMBERS = "lineNumbers";
 const SETTING_MANIFEST = "manifest";
-const DEFAULT_CONFIGURED_NAME = "flatten";
-const DEFAULT_MAX_FILE_BYTES = 400_000;
+const SETTING_CONFIGURATIONS = "configurations";
+const SETTING_DEFAULT_CONFIGURATION = "defaultConfiguration";
+const SETTING_SELECTION_NAME = "selectionName";
+const SETTING_SELECTION_EXTENSION = "selectionExtension";
 
 /*
  * Output files are written to the workspace root as
@@ -108,6 +123,40 @@ function toUris(value: unknown): vscodeType.Uri[] {
   return [];
 }
 
+type ConfiguredRequest = {
+  configuration?: string;
+  interactive: boolean;
+};
+
+/*
+ * The configured command is used from the palette (interactive) and from the
+ * shell (`flatten --config context`, non-interactive). Accept a plain name or
+ * an options object so the shell never has to open a quick pick.
+ */
+function parseConfiguredRequest(value: unknown): ConfiguredRequest {
+  if (typeof value === "string") {
+    const configuration = value.trim();
+
+    return {
+      configuration: configuration === "" ? undefined : configuration,
+      interactive: false,
+    };
+  }
+
+  if (typeof value === "object" && value != null) {
+    const record = value as Record<string, unknown>;
+    const rawConfiguration = record.configuration;
+    const configuration =
+      typeof rawConfiguration === "string" && rawConfiguration.trim() !== ""
+        ? rawConfiguration.trim()
+        : undefined;
+
+    return { configuration, interactive: record.interactive !== false };
+  }
+
+  return { interactive: true };
+}
+
 /*
  * Workspace-relative path derived from the workspace root instead of
  * asRelativePath(): the local-folder and OPFS providers both expose `file`
@@ -134,90 +183,6 @@ function workspaceRelativePath(
   }
 
   return vscode.workspace.asRelativePath(uri, false).replaceAll("\\", "/");
-}
-
-/*
- * Settings shared by both flatten commands. `exclude` is compiled to
- * matchers up front so traversal never re-parses the same patterns for
- * every file.
- */
-type FlattenSettings = {
-  exclude: Array<(path: string) => boolean>;
-  maxFileBytes: number;
-  outputSegments: string[];
-  includeHidden: boolean;
-  header: boolean;
-  lineNumbers: boolean;
-  manifest: boolean;
-};
-
-function normalizedPattern(value: string): string {
-  return value
-    .trim()
-    .replaceAll("\\", "/")
-    .replace(/^\.?\//, "")
-    .replace(/\/+$/, "");
-}
-
-function stringEntries(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
-    : [];
-}
-
-/*
- * The configured output folder is a workspace-relative path. `.` and `..`
- * segments are dropped so a bundle can never be written outside the
- * workspace, and characters that are awkward in browser or Windows file
- * systems are replaced with `-`.
- */
-function outputDirectorySegments(value: string | undefined): string[] {
-  return (value ?? "")
-    .trim()
-    .replaceAll("\\", "/")
-    .split("/")
-    .map((segment) => segment.trim())
-    .filter((segment) => segment !== "" && segment !== "." && segment !== "..")
-    .map((segment) => segment.replace(/[<>:"|?*~]+/g, "-").replace(/[.\s]+$/g, ""))
-    .filter((segment) => segment !== "");
-}
-
-function readFlattenSettings(
-  vscode: typeof vscodeType,
-  workspaceRootUri: vscodeType.Uri,
-): FlattenSettings {
-  const config = vscode.workspace.getConfiguration(CONFIG_SECTION, workspaceRootUri);
-
-  const exclude = stringEntries(config.get<unknown>(SETTING_EXCLUDE, []))
-    .map(normalizedPattern)
-    .filter((pattern) => pattern !== "")
-    .map((pattern) => createGlobMatcher(pattern));
-
-  const rawMaxFileBytes = config.get<number>(SETTING_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES);
-  const maxFileBytes =
-    typeof rawMaxFileBytes === "number" && Number.isFinite(rawMaxFileBytes) && rawMaxFileBytes >= 0
-      ? Math.floor(rawMaxFileBytes)
-      : DEFAULT_MAX_FILE_BYTES;
-
-  return {
-    exclude,
-    maxFileBytes,
-    outputSegments: outputDirectorySegments(config.get<string>(SETTING_OUTPUT_DIRECTORY, "")),
-    includeHidden: config.get<boolean>(SETTING_INCLUDE_HIDDEN, true),
-    header: config.get<boolean>(SETTING_HEADER, true),
-    lineNumbers: config.get<boolean>(SETTING_LINE_NUMBERS, false),
-    manifest: config.get<boolean>(SETTING_MANIFEST, false),
-  };
-}
-
-function outputDirectoryUri(
-  vscode: typeof vscodeType,
-  workspaceRootUri: vscodeType.Uri,
-  settings: FlattenSettings,
-): vscodeType.Uri {
-  return settings.outputSegments.length > 0
-    ? vscode.Uri.joinPath(workspaceRootUri, ...settings.outputSegments)
-    : workspaceRootUri;
 }
 
 function isHiddenName(name: string): boolean {
@@ -573,15 +538,149 @@ async function nextBundleNumber(
   return highest + 1;
 }
 
-async function outputFileName(
+/*
+ * Sentinel used while resolving a selection template that contains `${n}`.
+ * It survives output-path sanitizing, so the number can be filled in after
+ * the target directory has been scanned for the next free value.
+ */
+const SELECTION_NUMBER_TOKEN = "__flatten_number_token__";
+
+async function nextBundleNumberForPattern(
   vscode: typeof vscodeType,
   outputDirectory: vscodeType.Uri,
-  selections: Array<{ path: string; isDirectory: boolean }>,
-): Promise<string> {
-  const slug = selectionSlug(selections);
-  const number = await nextBundleNumber(vscode, outputDirectory);
+  prefix: string,
+  suffix: string,
+): Promise<number> {
+  let entries: Array<[string, vscodeType.FileType]>;
 
-  return `#${slug != null ? `${slug}#` : ""}${number}.md`;
+  try {
+    entries = await vscode.workspace.fs.readDirectory(outputDirectory);
+  } catch {
+    return 1;
+  }
+
+  let highest = 0;
+
+  for (const [name, type] of entries) {
+    if ((type & vscode.FileType.File) === 0) {
+      continue;
+    }
+
+    if (!name.startsWith(prefix) || !name.endsWith(suffix)) {
+      continue;
+    }
+
+    const middle = name.slice(prefix.length, name.length - suffix.length);
+
+    if (/^\d+$/.test(middle)) {
+      highest = Math.max(highest, Number(middle));
+    }
+  }
+
+  return highest + 1;
+}
+
+function expandSelectionTemplate(
+  template: string,
+  tokens: { slug: string; number: string; date: string; ext: string },
+): string {
+  return template
+    .replaceAll("${slug}", tokens.slug)
+    .replaceAll("${n}", tokens.number)
+    .replaceAll("${date}", tokens.date)
+    .replaceAll("${ext}", tokens.ext);
+}
+
+/*
+ * Resolve the selected-files output path.
+ *
+ * An empty `selectionName` keeps the historical `#<folders>#<n>.md` naming.
+ * A template may contain `${slug}`, `${n}`, `${date}` and `${ext}`. When
+ * `${n}` is present it auto-increments within the target folder; otherwise
+ * the same file is replaced on each run.
+ */
+async function selectionOutputTarget(
+  vscode: typeof vscodeType,
+  workspaceRootUri: vscodeType.Uri,
+  settings: FlattenSettings,
+  selections: FlattenSelection[],
+): Promise<{ target?: OutputTarget; problem?: string }> {
+  const template = settings.selectionName.trim();
+
+  if (template === "") {
+    const slug = selectionSlug(selections);
+    const outputDirectory =
+      settings.outputSegments.length > 0
+        ? vscode.Uri.joinPath(workspaceRootUri, ...settings.outputSegments)
+        : workspaceRootUri;
+    const number = await nextBundleNumber(vscode, outputDirectory);
+    const fileName = `#${slug != null ? `${slug}#` : ""}${number}.md`;
+
+    return {
+      target: {
+        directorySegments: settings.outputSegments,
+        fileName,
+        relativePath: [...settings.outputSegments, fileName].join("/"),
+      },
+    };
+  }
+
+  const numberOccurrences = template.split("${n}").length - 1;
+
+  if (numberOccurrences > 1) {
+    return { problem: "selectionName may use ${n} only once." };
+  }
+
+  const slug = selectionSlug(selections) ?? "flatten";
+  const date = new Date().toISOString().slice(0, 10);
+  const hasNumber = numberOccurrences === 1;
+
+  let target = resolveOutputTarget(
+    settings.outputSegments,
+    expandSelectionTemplate(template, {
+      slug,
+      number: hasNumber ? SELECTION_NUMBER_TOKEN : "",
+      date,
+      ext: settings.selectionExtension,
+    }),
+    DEFAULT_CONFIGURED_NAME,
+  );
+
+  if (!hasNumber) {
+    return { target };
+  }
+
+  if (target.directorySegments.some((segment) => segment.includes(SELECTION_NUMBER_TOKEN))) {
+    return { problem: "selectionName may use ${n} only in the file name." };
+  }
+
+  if (!target.fileName.includes(SELECTION_NUMBER_TOKEN)) {
+    return { problem: "selectionName could not resolve ${n}." };
+  }
+
+  const [prefix, ...rest] = target.fileName.split(SELECTION_NUMBER_TOKEN);
+  const suffix = rest.join(SELECTION_NUMBER_TOKEN);
+  const outputDirectory =
+    target.directorySegments.length > 0
+      ? vscode.Uri.joinPath(workspaceRootUri, ...target.directorySegments)
+      : workspaceRootUri;
+  const number = await nextBundleNumberForPattern(vscode, outputDirectory, prefix, suffix);
+  const fileName = target.fileName.replaceAll(SELECTION_NUMBER_TOKEN, String(number));
+
+  target = {
+    ...target,
+    fileName,
+    relativePath: [...target.directorySegments, fileName].join("/"),
+  };
+
+  return { target };
+}
+
+function dropBundledPath(result: FlattenResult, relativePath: string): void {
+  const before = result.files.length;
+
+  result.files = result.files.filter((file) => file.path !== relativePath);
+  result.included = Math.max(0, result.included - (before - result.files.length));
 }
 
 function withLineNumbers(content: string): string {
@@ -642,6 +741,7 @@ async function collectSections(
   sources: FlattenSource[],
   settings: FlattenSettings,
   outputChannel: vscodeType.OutputChannel,
+  skipRelativePaths: ReadonlySet<string> = new Set(),
 ): Promise<FlattenResult> {
   const files: FlattenFile[] = [];
   const selections: FlattenSelection[] = [];
@@ -651,6 +751,15 @@ async function collectSections(
 
   const addFiles = async (uris: vscodeType.Uri[]): Promise<void> => {
     for (const uri of uris) {
+      /*
+       * Never fold the configured output file back into its own bundle. This
+       * also covers custom names such as `context/src.txt`, which the
+       * `#...#n.md` pattern check does not recognize.
+       */
+      if (skipRelativePaths.has(workspaceRelativePath(vscode, workspaceRootUri, uri))) {
+        continue;
+      }
+
       /*
        * A file can appear twice when the user selects a folder and one of its
        * descendants, when a glob overlaps another include, or when the same
@@ -751,45 +860,33 @@ function bundleMarkdown(result: FlattenResult, settings: FlattenSettings): strin
 
 async function writeBundle(
   vscode: typeof vscodeType,
-  outputDirectory: vscodeType.Uri,
-  outputSegments: string[],
-  fileName: string,
+  workspaceRootUri: vscodeType.Uri,
+  target: OutputTarget,
   result: FlattenResult,
   settings: FlattenSettings,
   outputChannel: vscodeType.OutputChannel,
 ): Promise<string> {
-  if (outputSegments.length > 0) {
+  const outputDirectory =
+    target.directorySegments.length > 0
+      ? vscode.Uri.joinPath(workspaceRootUri, ...target.directorySegments)
+      : workspaceRootUri;
+
+  if (target.directorySegments.length > 0) {
     await ensureWorkspaceDirectory(vscode, outputDirectory);
   }
 
-  const outFile = vscode.Uri.joinPath(outputDirectory, fileName);
-  const relativePath = [...outputSegments, fileName].join("/");
+  const outFile = vscode.Uri.joinPath(outputDirectory, target.fileName);
 
   await vscode.workspace.fs.writeFile(
     outFile,
     new TextEncoder().encode(bundleMarkdown(result, settings)),
   );
 
-  outputChannel.appendLine(`[flatten] wrote ${result.included} file(s) to ${relativePath}.`);
+  outputChannel.appendLine(`[flatten] wrote ${result.included} file(s) to ${target.relativePath}.`);
 
   await vscode.window.showTextDocument(outFile);
 
-  return relativePath;
-}
-
-/*
- * The configured output name is a file name, not a path: separators and
- * characters that are invalid on Windows are replaced, `~` is removed
- * because Chromium's File System Access API rejects it, and `.md` is
- * appended when the setting omits it.
- */
-function configuredFileName(value: string | undefined): string {
-  const trimmed = (value ?? "").trim();
-  const base = trimmed.toLowerCase().endsWith(".md") ? trimmed.slice(0, -3) : trimmed;
-
-  const safe = base.replace(/[\\/:*?"<>|~]+/g, "-").replace(/^[.\s]+|[.\s]+$/g, "");
-
-  return `${safe.length > 0 ? safe : DEFAULT_CONFIGURED_NAME}.md`;
+  return target.relativePath;
 }
 
 async function resolveConfiguredIncludes(
@@ -891,10 +988,11 @@ export default {
             default: DEFAULT_CONFIGURED_NAME,
             scope: "window",
             markdownDescription:
-              "Output file name used by `Flatten: Combine Configured Files into Markdown`. " +
-              "`.md` is appended when omitted. The bundle is written to " +
-              "`dataverseIde.flatten.outputDirectory` (the workspace root by default) " +
-              "and replaced on each run.",
+              "Output path used by `Flatten: Combine Configured Files into Markdown`, relative " +
+              "to `dataverseIde.flatten.outputDirectory`. The path may contain folders, which " +
+              "are created as needed, and the extension is kept as written. `.md` is appended " +
+              "when the name has no extension. The file is replaced on each run. " +
+              "Example: `context/src.txt`.",
           },
 
           [`${CONFIG_SECTION}.${SETTING_INCLUDE}`]: {
@@ -940,7 +1038,7 @@ export default {
             markdownDescription:
               "Workspace-relative folder where bundles are written. Empty writes to the " +
               "workspace root. Missing folders are created, and `.`/`..` segments are ignored. " +
-              "Example: `.flatten`.",
+              "`name`/`selectionName` may add subfolders below this base. Example: `.flatten`.",
           },
 
           [`${CONFIG_SECTION}.${SETTING_INCLUDE_HIDDEN}`]: {
@@ -978,6 +1076,87 @@ export default {
             markdownDescription:
               "Add a `## Files` summary listing each bundled path, line count and size before " +
               "the file sections. Useful when a chat client may truncate the bundle.",
+          },
+
+          [`${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}`]: {
+            type: "object",
+            default: {},
+            scope: "window",
+            additionalProperties: {
+              type: "object",
+              properties: {
+                include: {
+                  type: "array",
+                  items: { type: "string" },
+                  markdownDescription: "Workspace-relative files, folders and glob patterns.",
+                },
+                exclude: {
+                  type: "array",
+                  items: { type: "string" },
+                  markdownDescription:
+                    "Glob patterns skipped while expanding folders and globs. Replaces the " +
+                    "top-level exclude list when present.",
+                },
+                name: {
+                  type: "string",
+                  markdownDescription:
+                    "Output path relative to `outputDirectory`; folders are created and the " +
+                    "extension is preserved. Defaults to the configuration name.",
+                },
+                outputDirectory: {
+                  type: "string",
+                  markdownDescription:
+                    "Workspace-relative output folder. Overrides the top-level value; use an " +
+                    "empty string to write from the workspace root.",
+                },
+                maxFileBytes: { type: "number", minimum: 0 },
+                includeHidden: { type: "boolean" },
+                header: { type: "boolean" },
+                lineNumbers: { type: "boolean" },
+                manifest: { type: "boolean" },
+              },
+              additionalProperties: false,
+            },
+            markdownDescription:
+              "Named configurations keyed by name. Each entry overrides the matching top-level " +
+              "`dataverseIde.flatten.*` setting; omitted keys are inherited. `include` and " +
+              "`exclude` replace the top-level lists rather than appending to them. " +
+              "Run one with `flatten --config <name>` or pick it from the configured-files " +
+              'command. Example: `{ "context": { "name": "context/src.txt", ' +
+              '"include": ["src"] } }`.',
+          },
+
+          [`${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}`]: {
+            type: "string",
+            default: "",
+            scope: "window",
+            markdownDescription:
+              "Named configuration used by `flatten --configured` and other non-interactive " +
+              "runs. Leave empty to use the single named configuration automatically, or the " +
+              "top-level settings when no named configurations exist. The command palette " +
+              "shows a picker whenever more than one configuration is available.",
+          },
+
+          [`${CONFIG_SECTION}.${SETTING_SELECTION_NAME}`]: {
+            type: "string",
+            default: "",
+            scope: "window",
+            markdownDescription:
+              "Output name template for `Flatten: Combine Selected Files into Markdown`. " +
+              "Tokens: `${slug}` (selected folder slug), `${n}` (auto-incrementing number), " +
+              "`${date}` (`YYYY-MM-DD`) and `${ext}` (from `selectionExtension`). The path is " +
+              "relative to `outputDirectory`, may contain folders, and keeps its extension; " +
+              "`.md` is appended when omitted. Without `${n}` the file is replaced each run. " +
+              "Leave empty for the legacy `#<folders>#<n>.md` names.",
+          },
+
+          [`${CONFIG_SECTION}.${SETTING_SELECTION_EXTENSION}`]: {
+            type: "string",
+            default: DEFAULT_SELECTION_EXTENSION,
+            scope: "window",
+            markdownDescription:
+              "Extension used by the `${ext}` token in `dataverseIde.flatten.selectionName`. " +
+              "Do not include the dot. Example: `txt`.",
           },
         },
       },
@@ -1043,7 +1222,13 @@ export default {
           return;
         }
 
-        const settings = readFlattenSettings(vscode, context.workspaceRootUri);
+        const configurations = listFlattenConfigurations(vscode, context.workspaceRootUri);
+
+        for (const problem of configurations.problems) {
+          outputChannel.appendLine(`[flatten] ${problem}`);
+        }
+
+        const settings = configurations.base.settings;
 
         const result = await collectSections(
           vscode,
@@ -1061,14 +1246,40 @@ export default {
           return;
         }
 
-        const outputDirectory = outputDirectoryUri(vscode, context.workspaceRootUri, settings);
-        const fileName = await outputFileName(vscode, outputDirectory, result.selections);
+        const resolvedTarget = await selectionOutputTarget(
+          vscode,
+          context.workspaceRootUri,
+          settings,
+          result.selections,
+        );
+
+        if (resolvedTarget.target == null) {
+          await vscode.window.showWarningMessage(
+            `Flatten: ${resolvedTarget.problem ?? "could not resolve the output name"}.`,
+          );
+
+          return;
+        }
+
+        /*
+         * A custom selection template can point at a file inside the selected
+         * folder. Drop it if it was collected so the bundle never contains
+         * itself.
+         */
+        dropBundledPath(result, resolvedTarget.target.relativePath);
+
+        if (result.files.length === 0) {
+          await vscode.window.showWarningMessage(
+            "Flatten: no readable text files in the selection.",
+          );
+
+          return;
+        }
 
         return writeBundle(
           vscode,
-          outputDirectory,
-          settings.outputSegments,
-          fileName,
+          context.workspaceRootUri,
+          resolvedTarget.target,
           result,
           settings,
           outputChannel,
@@ -1078,30 +1289,123 @@ export default {
 
     const flattenConfiguredCommand = vscode.commands.registerCommand(
       COMMAND_FLATTEN_CONFIGURED,
-      async () => {
-        const config = vscode.workspace.getConfiguration(CONFIG_SECTION, context.workspaceRootUri);
-        const settings = readFlattenSettings(vscode, context.workspaceRootUri);
-        const rawIncludes = config.get<unknown>(SETTING_INCLUDE, []);
-        const problems: string[] = [];
+      async (request?: unknown) => {
+        const configuredRequest = parseConfiguredRequest(request);
+        const configurations = listFlattenConfigurations(vscode, context.workspaceRootUri);
 
-        if (!Array.isArray(rawIncludes)) {
-          problems.push(`"${CONFIG_SECTION}.${SETTING_INCLUDE}" must be an array of paths.`);
+        for (const problem of configurations.problems) {
+          outputChannel.appendLine(`[flatten] ${problem}`);
         }
 
-        const includes = Array.isArray(rawIncludes)
-          ? rawIncludes.filter((entry): entry is string => typeof entry === "string")
-          : [];
+        const baseAvailable = configurations.base.settings.include.length > 0;
+        const candidates: FlattenConfiguration[] = [];
 
-        if (Array.isArray(rawIncludes) && includes.length !== rawIncludes.length) {
-          problems.push(
-            'Ignored non-string entries in "' + `${CONFIG_SECTION}.${SETTING_INCLUDE}".`,
+        if (baseAvailable) {
+          candidates.push(configurations.base);
+        }
+
+        candidates.push(...configurations.profiles.values());
+
+        const findConfiguration = (key: string): FlattenConfiguration | undefined => {
+          const profile = configurations.profiles.get(key);
+
+          if (profile != null) {
+            return profile;
+          }
+
+          return key === BASE_CONFIGURATION_KEY && baseAvailable ? configurations.base : undefined;
+        };
+
+        let selected: FlattenConfiguration | undefined;
+
+        if (configuredRequest.configuration != null) {
+          selected = findConfiguration(configuredRequest.configuration);
+
+          if (selected == null) {
+            await vscode.window.showWarningMessage(
+              `Flatten: unknown configuration "${configuredRequest.configuration}".` +
+                (candidates.length > 0
+                  ? ` Available: ${candidates.map((candidate) => candidate.key).join(", ")}.`
+                  : ""),
+            );
+
+            return;
+          }
+        } else if (configurations.profiles.size === 0) {
+          selected = configurations.base;
+        } else if (!configuredRequest.interactive) {
+          const defaultKey = configurations.defaultConfiguration;
+
+          if (defaultKey != null) {
+            selected = findConfiguration(defaultKey);
+          }
+
+          if (selected == null && configurations.profiles.size === 1) {
+            selected = configurations.profiles.values().next().value;
+          }
+
+          if (selected == null) {
+            await vscode.window.showWarningMessage(
+              "Flatten: multiple configurations; use `flatten --config <name>` or set " +
+                `"${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}". Available: ` +
+                `${candidates.map((candidate) => candidate.key).join(", ")}.`,
+            );
+
+            return;
+          }
+        } else if (candidates.length === 1) {
+          selected = candidates[0];
+        } else {
+          const ordered = [...candidates];
+          const defaultKey = configurations.defaultConfiguration;
+
+          if (defaultKey != null) {
+            const index = ordered.findIndex((candidate) => candidate.key === defaultKey);
+
+            if (index > 0) {
+              ordered.unshift(...ordered.splice(index, 1));
+            }
+          }
+
+          const picked = await vscode.window.showQuickPick(
+            ordered.map((candidate) => ({
+              label: candidate.key,
+              description:
+                candidate === configurations.base
+                  ? "top-level dataverseIde.flatten.*"
+                  : candidate.settings.include.slice(0, 2).join(", "),
+              detail: `writes ${
+                resolveOutputTarget(
+                  candidate.settings.outputSegments,
+                  candidate.settings.name,
+                  DEFAULT_CONFIGURED_NAME,
+                ).relativePath
+              }`,
+              configuration: candidate,
+            })),
+            { title: "Flatten: Choose a configuration" },
           );
+
+          if (picked == null) {
+            return;
+          }
+
+          selected = picked.configuration;
         }
 
-        if (includes.length === 0) {
+        if (selected == null) {
+          selected = configurations.base;
+        }
+
+        if (selected.settings.include.length === 0) {
+          const settingHint =
+            selected.key === BASE_CONFIGURATION_KEY
+              ? `"${CONFIG_SECTION}.${SETTING_INCLUDE}"`
+              : `"${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include" ` +
+                "(or a top-level include)";
+
           await vscode.window.showWarningMessage(
-            `Flatten: set "${CONFIG_SECTION}.${SETTING_INCLUDE}" to at least one ` +
-              "workspace-relative file or folder.",
+            `Flatten: set ${settingHint} to at least one workspace-relative file or folder.`,
           );
 
           return;
@@ -1110,29 +1414,37 @@ export default {
         const resolved = await resolveConfiguredIncludes(
           vscode,
           context.workspaceRootUri,
-          includes,
+          selected.settings.include,
         );
 
-        problems.push(...resolved.problems);
+        for (const problem of resolved.problems) {
+          outputChannel.appendLine(`[flatten] ${problem}`);
+        }
 
         if (resolved.sources.length === 0) {
           await vscode.window.showWarningMessage(
-            `Flatten: no valid paths or globs in "${CONFIG_SECTION}.${SETTING_INCLUDE}".`,
+            `Flatten: no valid paths or globs in "${
+              selected.key === BASE_CONFIGURATION_KEY
+                ? `${CONFIG_SECTION}.${SETTING_INCLUDE}`
+                : `${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include`
+            }".`,
           );
 
           return;
         }
 
-        for (const problem of problems) {
-          outputChannel.appendLine(`[flatten] ${problem}`);
-        }
-
+        const target = resolveOutputTarget(
+          selected.settings.outputSegments,
+          selected.settings.name,
+          DEFAULT_CONFIGURED_NAME,
+        );
         const result = await collectSections(
           vscode,
           context.workspaceRootUri,
           resolved.sources,
-          settings,
+          selected.settings,
           outputChannel,
+          new Set([target.relativePath]),
         );
 
         if (result.files.length === 0) {
@@ -1143,16 +1455,12 @@ export default {
           return;
         }
 
-        const fileName = configuredFileName(config.get<string>(SETTING_NAME));
-        const outputDirectory = outputDirectoryUri(vscode, context.workspaceRootUri, settings);
-
         return writeBundle(
           vscode,
-          outputDirectory,
-          settings.outputSegments,
-          fileName,
+          context.workspaceRootUri,
+          target,
           result,
-          settings,
+          selected.settings,
           outputChannel,
         );
       },

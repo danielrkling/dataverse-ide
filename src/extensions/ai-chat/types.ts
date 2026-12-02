@@ -54,6 +54,7 @@ export type ChatEvent =
   | { type: "session" }
   | { type: "history" }
   | { type: "delta"; messageId: string; content: string }
+  | { type: "tool"; messageId: string; call: StoredToolCall }
   | { type: "status"; status: ChatStatus };
 
 let idCounter = 0;

@@ -18,7 +18,7 @@ folder without zip files.
 1. Select files or folders in the explorer.
 2. Right-click and choose `Flatten: Combine Selected Files into Markdown`.
 3. The bundle opens in the editor and is written to the workspace root as
-   `#<folders>#<n>.md`.
+   `#<folders>#<n>.md` (unless `dataverseIde.flatten.selectionName` is set).
 
 Examples:
 
@@ -32,22 +32,27 @@ an earlier one.
 ## Flatten a configured set of files
 
 `Flatten: Combine Configured Files into Markdown` reads the workspace settings below. The
-selected-files command uses the same settings except for `name` and `include`.
+selected-files command uses the same settings except for `name` and `include`, and adds
+`selectionName`/`selectionExtension` for its own output path.
 
-| Setting                                | Default   | Purpose                                                        |
-| -------------------------------------- | --------- | -------------------------------------------------------------- |
-| `dataverseIde.flatten.name`            | `flatten` | Output file name; `.md` is appended when omitted.              |
-| `dataverseIde.flatten.include`         | `[]`      | Workspace-relative files, folders and glob patterns.           |
-| `dataverseIde.flatten.exclude`         | `[]`      | Glob patterns skipped while expanding folders and globs.       |
-| `dataverseIde.flatten.maxFileBytes`    | `400000`  | Larger files become a short note instead of their full text.   |
-| `dataverseIde.flatten.outputDirectory` | `""`      | Workspace-relative output folder; empty means workspace root.  |
-| `dataverseIde.flatten.includeHidden`   | `true`    | Include dotfiles/dot-folders during folder and glob expansion. |
-| `dataverseIde.flatten.header`          | `true`    | Write the generated title and timestamp.                       |
-| `dataverseIde.flatten.lineNumbers`     | `false`   | Prefix each bundled line with its line number.                 |
-| `dataverseIde.flatten.manifest`        | `false`   | Add a `## Files` summary with line counts and sizes.           |
+| Setting                                     | Default   | Purpose                                                                      |
+| ------------------------------------------- | --------- | ---------------------------------------------------------------------------- |
+| `dataverseIde.flatten.name`                 | `flatten` | Output path relative to `outputDirectory`; `.md` appended if no extension.   |
+| `dataverseIde.flatten.include`              | `[]`      | Workspace-relative files, folders and glob patterns.                         |
+| `dataverseIde.flatten.exclude`              | `[]`      | Glob patterns skipped while expanding folders and globs.                     |
+| `dataverseIde.flatten.maxFileBytes`         | `400000`  | Larger files become a short note instead of their full text.                 |
+| `dataverseIde.flatten.outputDirectory`      | `""`      | Workspace-relative output folder; empty means workspace root.                |
+| `dataverseIde.flatten.includeHidden`        | `true`    | Include dotfiles/dot-folders during folder and glob expansion.               |
+| `dataverseIde.flatten.header`               | `true`    | Write the generated title and timestamp.                                     |
+| `dataverseIde.flatten.lineNumbers`          | `false`   | Prefix each bundled line with its line number.                               |
+| `dataverseIde.flatten.manifest`             | `false`   | Add a `## Files` summary with line counts and sizes.                         |
+| `dataverseIde.flatten.configurations`       | `{}`      | Named configurations keyed by name; each entry overrides the defaults.       |
+| `dataverseIde.flatten.defaultConfiguration` | `""`      | Configuration used by `flatten --configured` and other non-interactive runs. |
+| `dataverseIde.flatten.selectionName`        | `""`      | Output name template for the selected-files command.                         |
+| `dataverseIde.flatten.selectionExtension`   | `md`      | Extension used by `${ext}` in `selectionName`.                               |
 
 ```json
-"dataverseIde.flatten.name": "llm-context",
+"dataverseIde.flatten.name": "context/llm-context.txt",
 "dataverseIde.flatten.include": ["src", "node_modules/**/*.{md,d.ts}", "package.json"],
 "dataverseIde.flatten.exclude": ["**/*.map", "**/*.min.*", "**/package-lock.json"],
 "dataverseIde.flatten.outputDirectory": ".flatten",
@@ -55,15 +60,55 @@ selected-files command uses the same settings except for `name` and `include`.
 "dataverseIde.flatten.manifest": true
 ```
 
-From the Dataverse shell, combine explicit paths or the configured includes:
+`name` is a path relative to `outputDirectory`. Missing folders are created, and the
+extension is kept as written; `.md` is appended only when the name has no extension. The
+example above writes `.flatten/context/llm-context.txt`. The content is still the Markdown
+bundle described below, regardless of the file extension.
 
-```sh
-flatten                       # use dataverseIde.flatten.include
-flatten src/app.ts src/extensions
-flatten --configured
+### Named configurations
+
+Add reusable variants under `dataverseIde.flatten.configurations`. Each key is a
+configuration name, and each entry overrides the matching top-level setting:
+
+```json
+"dataverseIde.flatten.configurations": {
+  "context": {
+    "name": "context/src.txt",
+    "include": ["src", "package.json"],
+    "exclude": ["**/*.test.ts"],
+    "header": false,
+    "manifest": true
+  },
+  "review": {
+    "name": "review/components.md",
+    "include": ["src/components"]
+  }
+},
+"dataverseIde.flatten.defaultConfiguration": "context"
 ```
 
-Paths resolve against the shell's current directory. The command prints the bundle file name.
+- Omitted keys inherit the top-level value. `include` and `exclude` replace the top-level
+  lists when present.
+- A configuration without `name` writes `<configuration-name>.md` below `outputDirectory`.
+- `Flatten: Combine Configured Files into Markdown` shows a picker when more than one
+  configuration is available. The top-level settings appear as `default` when `include` is
+  non-empty.
+- `defaultConfiguration` is used by `flatten --configured`; the command palette still lets
+  you choose when multiple configurations exist.
+
+From the Dataverse shell, combine explicit paths, the default configuration, or a named
+configuration:
+
+```sh
+flatten                       # default configured files
+flatten src/app.ts src/extensions
+flatten --configured
+flatten --config context
+flatten --list
+```
+
+Paths resolve against the shell's current directory. The command prints the bundle file name,
+including any output folders.
 
 - Paths are relative to the workspace root. Absolute paths are not used.
 - Folders are expanded recursively with the same exclusions and 500-file cap as selected
@@ -85,11 +130,35 @@ Paths resolve against the shell's current directory. The command prints the bund
   default exclusions are disabled below that prefix, so package `dist` type definitions are
   included. Globs rooted elsewhere keep the normal exclusions. Each glob is capped at 10,000
   matched files and 20,000 visited folders.
-- The output is written to `dataverseIde.flatten.outputDirectory` (the workspace root by
-  default) and replaced on each run; use the selected-files command when you need numbered,
-  non-overwriting bundles.
+- The output path is `dataverseIde.flatten.outputDirectory` plus
+  `dataverseIde.flatten.name` (the workspace root and `flatten.md` by default). It is
+  replaced on each run; use the selected-files command, or put `${n}` in `selectionName`,
+  when you need numbered, non-overwriting bundles.
 - Run the command from the command palette or the welcome page. If the include list is empty
   or contains no readable files, a warning explains what to fix.
+
+### Selected-files output names
+
+By default the selected-files command keeps the numbered `#<folders>#<n>.md` names. Set
+`dataverseIde.flatten.selectionName` to use your own path and extension:
+
+```json
+"dataverseIde.flatten.selectionName": "context/${slug}-${n}.${ext}",
+"dataverseIde.flatten.selectionExtension": "txt"
+```
+
+Tokens:
+
+| Token     | Value                                                                 |
+| --------- | --------------------------------------------------------------------- |
+| `${slug}` | Short slug built from the selected folders, or `flatten` when empty.  |
+| `${n}`    | Next number in the target folder. Omit it to overwrite the same file. |
+| `${date}` | Current UTC date as `YYYY-MM-DD`.                                     |
+| `${ext}`  | `dataverseIde.flatten.selectionExtension` without the dot.            |
+
+The path is relative to `outputDirectory`, may contain folders, and keeps its literal
+extension; `.md` is appended when the resolved name has no extension. `${n}` must appear in
+the file name, not in a folder segment.
 
 ## What goes into the bundle
 
@@ -137,8 +206,9 @@ Generated 2026-11-02T10:14:00.000Z — 3 file(s)
   disabled for the rest of that glob's subtree.
 - Each glob is capped at **10,000 matched files** and **20,000 visited folders**.
 - Previous flatten bundles (`#…#n.md`, plus legacy `~…#n.md`) are skipped, so flattening a
-  folder twice does not fold an earlier bundle into the new one. Place bundles in
-  `dataverseIde.flatten.outputDirectory` to keep them out of the source tree.
+  folder twice does not fold an earlier bundle into the new one. The configured command also
+  skips its own resolved output path, including custom names such as `context/src.txt`.
+- Place bundles in `dataverseIde.flatten.outputDirectory` to keep them out of the source tree.
 
 ## Recipes
 
@@ -181,7 +251,10 @@ markdown file, so it diffs and commits like any other.
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `select one or more files in the explorer first` | The command was run from the palette with no selection. Select files in the explorer or pass them from the context menu.                                                                          |
 | `no readable text files in the selection`        | Everything selected was unreadable. Check permissions and that the paths exist.                                                                                                                   |
-| `set "dataverseIde.flatten.include" …`           | The configured command has no include paths. Add workspace-relative files, folders or globs to the setting.                                                                                       |
+| `set "dataverseIde.flatten.include" …`           | The configured command has no include paths. Add workspace-relative files, folders or globs to the setting, or to `configurations.<name>.include`.                                                |
+| `multiple configurations; use flatten --config`  | More than one named configuration exists and no default is set. Run `flatten --config <name>` or set `dataverseIde.flatten.defaultConfiguration`.                                                 |
+| `unknown configuration "…"`                      | The requested name is not a key in `dataverseIde.flatten.configurations`. Run `flatten --list` to see the names.                                                                                  |
+| `selectionName may use ${n} only once`           | Remove the extra `${n}` token from `dataverseIde.flatten.selectionName`, or drop it to overwrite the same file.                                                                                   |
 | A file appears as a placeholder                  | Its extension is not in the known text list (for example an image or a binary), it could not be read, or it is larger than `dataverseIde.flatten.maxFileBytes`. Raise the limit or set it to `0`. |
 | Folder output is incomplete                      | Folder selections cap at 500 files and exclude `node_modules`, `dist`, `.git`, `_git` and `.ide-build`. Check `dataverseIde.flatten.exclude` and `includeHidden`.                                 |
 | Glob output is incomplete                        | Globs cap at 10,000 matched files and 20,000 visited folders. Check `dataverseIde.flatten.exclude` and `includeHidden`.                                                                           |
@@ -193,8 +266,10 @@ markdown file, so it diffs and commits like any other.
 - Text formats only; binary content is not embedded.
 - 500-file cap per folder selection; 10,000-file cap per glob.
 - `maxFileBytes` defaults to 400,000 bytes per file; `0` disables the per-file limit.
-- Output is written to the workspace root unless `outputDirectory` is set, not to the
-  selected folder.
+- Output is written below `outputDirectory` (workspace root by default), not to the selected
+  folder. `name`/`selectionName` may add folders below it.
+- The output extension is preserved as written. The bundle content is always Markdown, so a
+  `.txt` file still contains `## path` headings and fenced blocks.
 - Globs use picomatch syntax but do not support negation (`!`); a leading `!` is treated
   literally. Use `exclude` or separate include entries to choose what to bundle.
 
