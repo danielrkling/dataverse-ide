@@ -10,6 +10,7 @@
 import { registerFileUrlOnce } from "./shared/fileUrls.js";
 
 const EXTENSION_ICON_FILES: Record<string, string> = {
+  proxy: "proxy.svg",
   git: "git.svg",
   dataverse: "dataverse.svg",
   esbuild: "esbuild.svg",

@@ -60,6 +60,8 @@ export type PatchEdit = SearchReplaceEdit | WriteFileEdit | DeleteFileEdit | Uni
 export type PatchWarning = {
   message: string;
   raw?: string;
+  /** Informational only; do not turn an otherwise successful apply into a warning. */
+  kind?: "info";
 };
 
 export type ParsedPatchDocument = {
@@ -90,6 +92,7 @@ const KNOWN_FILE_NAMES = new Set([
 const SEARCH_START = /^\s*<{5,9}\s*(.*?)\s*$/;
 const SEARCH_SEPARATOR = /^\s*={5,9}\s*$/;
 const SEARCH_END = /^\s*>{5,9}\s*(?:REPLACE|NEW|AFTER|END)?\s*$/i;
+const BARE_REPLACE_END = /^\s*REPLACE\s*$/i;
 const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const FILE_MARKER =
   /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(?:file(?:\s*name)?|path)(?:\*\*|__)?\s*[:=]\s*(.+?)\s*$/i;
@@ -99,6 +102,9 @@ const XML_PATH = /<(file_path|filepath|path|file)>\s*([^<]*?)\s*<\/\1>/i;
 const XML_OLD = /<(old_string|old_str)>/i;
 const XML_NEW = /<(new_string|new_str)>/i;
 const CODEX_DIRECTIVE = /^\*\*\*\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$/i;
+const NO_FENCE_START = /^\s*={3,}\s*FILE\s*:\s*(.+?)\s*={3,}\s*$/i;
+const NO_FENCE_END = /^\s*={3,}\s*END\s+FILE\s*={3,}\s*$/i;
+const DELETE_FILE_MARKER = /^\s*#{0,6}\s*(?:\*\*|__)?Delete\s+File(?:\*\*|__)?\s*:\s*(.+?)\s*$/i;
 const DIFF_HEADER = /^\s*diff --git\s+/;
 const HUNK_HEADER = /^@@\s+-\d/;
 
@@ -211,6 +217,99 @@ function pathOnPreviousLine(lines: string[], lineIndex: number): string | undefi
   }
 
   return cleanPathCandidate(lines[index].trim(), false);
+}
+
+/*
+ * A fence-free full-file block for chat apps that strip Markdown code fences
+ * on copy (notably the Gemini web app):
+ *
+ *     === FILE: src/app.ts ===
+ *     ...complete file...
+ *     === END FILE ===
+ *
+ * The explicit end marker is what makes this unambiguous without a fence.
+ * If the block never closes, the `=== FILE: path ===` line is left to the
+ * normal path-marker handling so SEARCH/REPLACE and diff replies still work.
+ */
+function readNoFenceFileBlock(
+  lines: string[],
+  startIndex: number,
+): { edit: WriteFileEdit; nextIndex: number } | undefined {
+  const start = NO_FENCE_START.exec(lines[startIndex]);
+
+  if (start == null) {
+    return undefined;
+  }
+
+  const path = cleanPathCandidate(start[1], true);
+
+  if (path == null) {
+    return undefined;
+  }
+
+  let endIndex = -1;
+  let firstContentLine = true;
+
+  for (let index = startIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+
+    if (NO_FENCE_END.test(line)) {
+      endIndex = index;
+      break;
+    }
+
+    if (NO_FENCE_START.test(line)) {
+      return undefined;
+    }
+
+    if (firstContentLine && line.trim() !== "") {
+      firstContentLine = false;
+
+      /*
+       * If the first content is another patch construct, the FILE line was a
+       * path marker rather than a fence-free block. Hand it back to the normal
+       * parser. Once real content has started, later headings and code fences
+       * are file content and do not terminate the block.
+       */
+      if (
+        /^\s*(?:`{3,}|~{3,})/.test(line) ||
+        parseSearchStart(line) != null ||
+        /^\s*diff --git\s+/.test(line) ||
+        HUNK_HEADER.test(line) ||
+        CODEX_DIRECTIVE.test(line) ||
+        /^\*\*\*\s+Begin Patch/i.test(line) ||
+        XML_OLD.test(line) ||
+        explicitMarkerPath(line) != null ||
+        headingPath(line) != null
+      ) {
+        return undefined;
+      }
+    }
+  }
+
+  if (endIndex === -1) {
+    return undefined;
+  }
+
+  const contentLines = lines.slice(startIndex + 1, endIndex);
+
+  while (contentLines.length > 0 && contentLines[0].trim() === "") {
+    contentLines.shift();
+  }
+
+  while (contentLines.length > 0 && contentLines[contentLines.length - 1].trim() === "") {
+    contentLines.pop();
+  }
+
+  return {
+    edit: {
+      kind: "writeFile",
+      path,
+      content: contentLines.join("\n") + (contentLines.length > 0 ? "\n" : ""),
+      raw: lines.slice(startIndex, endIndex + 1).join("\n"),
+    },
+    nextIndex: endIndex + 1,
+  };
 }
 
 function headingPath(line: string): string | undefined {
@@ -335,11 +434,16 @@ function trimBlockPadding(lines: string[]): string {
   let start = 0;
   let end = lines.length;
 
-  if (start < end && lines[start].trim() === "") {
+  /*
+   * Chat replies routinely add blank lines around the old/new sections for
+   * readability. They are not part of the code and would make an otherwise
+   * correct SEARCH block fail to match, so drop them at both edges.
+   */
+  while (start < end && lines[start].trim() === "") {
     start += 1;
   }
 
-  if (end > start && lines[end - 1].trim() === "") {
+  while (end > start && lines[end - 1].trim() === "") {
     end -= 1;
   }
 
@@ -399,11 +503,24 @@ function readSearchBlock(
 ): { edit?: SearchReplaceEdit; nextIndex: number; warning?: PatchWarning } {
   let separator = -1;
   let end = -1;
+  let bareEnd = -1;
+  let sawBareReplaceBeforeSeparator = false;
+  let sawNestedStart = false;
 
   for (let index = startIndex + 1; index < lines.length; index += 1) {
     if (separator === -1) {
       if (SEARCH_SEPARATOR.test(lines[index])) {
         separator = index;
+        continue;
+      }
+
+      if (BARE_REPLACE_END.test(lines[index])) {
+        sawBareReplaceBeforeSeparator = true;
+      }
+
+      if (parseSearchStart(lines[index]) != null) {
+        sawNestedStart = true;
+        break;
       }
 
       continue;
@@ -413,15 +530,36 @@ function readSearchBlock(
       end = index;
       break;
     }
+
+    /*
+     * Some chats collapse `>>>>>>> REPLACE` into a bare `REPLACE` line.
+     * Remember it, but keep looking for the standard closing marker so a
+     * literal `REPLACE` line inside the replacement does not end it early.
+     */
+    if (bareEnd === -1 && BARE_REPLACE_END.test(lines[index])) {
+      bareEnd = index;
+    }
+  }
+
+  if (end === -1) {
+    end = bareEnd;
   }
 
   if (separator === -1 || end === -1) {
+    const raw = lines.slice(startIndex, Math.min(lines.length, startIndex + 40)).join("\n");
+    const message = sawNestedStart
+      ? "Ignored an unterminated SEARCH/REPLACE block: a new `<<<<<<< SEARCH` started before " +
+        "this one ended. Each block needs `=======` between the old and new text and " +
+        "`>>>>>>> REPLACE` at the end."
+      : sawBareReplaceBeforeSeparator
+        ? "Ignored an invalid SEARCH/REPLACE block: found a bare `REPLACE` line before a " +
+          "`=======` separator. Use `=======` between the old and new text and " +
+          "`>>>>>>> REPLACE` at the end."
+        : "Ignored an unterminated SEARCH/REPLACE block (missing ======= or >>>>>>>).";
+
     return {
       nextIndex: startIndex + 1,
-      warning: {
-        message: "Ignored an unterminated SEARCH/REPLACE block (missing ======= or >>>>>>>).",
-        raw: lines.slice(startIndex, Math.min(lines.length, startIndex + 20)).join("\n"),
-      },
+      warning: { message, raw },
     };
   }
 
@@ -858,7 +996,15 @@ function collectDiffLines(lines: string[], startIndex: number): { raw: string; n
     }
 
     if (line === "") {
-      if (sawHunk) {
+      /*
+       * Blank context lines are normally a single space. Chat clients often
+       * strip that trailing space, so an empty line inside a hunk must be
+       * kept. Only treat a blank as the end of the diff when the next
+       * non-empty line is clearly prose, not another patch line.
+       */
+      const next = lines[index + 1];
+
+      if (sawHunk && next != null && next.trim() !== "" && !isDiffLine(next)) {
         break;
       }
 
@@ -879,6 +1025,164 @@ function collectDiffLines(lines: string[], startIndex: number): { raw: string; n
   };
 }
 
+type DiffNormalization = {
+  text: string;
+  error?: string;
+};
+
+/*
+ * Normalize a unified diff before handing it to the `diff` package.
+ *
+ * Chat clients frequently strip the single leading space from blank context
+ * lines, leaving a genuinely empty line. Unified diff requires `" "` there, so
+ * the parser otherwise stops at the first blank line inside a hunk and reports
+ * a cryptic count error. Walk the @@ counts ourselves, restore blank context
+ * lines, and turn a truncated or miscounted hunk into an actionable message.
+ */
+function normalizeUnifiedDiff(raw: string): DiffNormalization {
+  const lines = raw.split("\n");
+  const output: string[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    const line = lines[index];
+    const header = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+
+    if (header == null) {
+      output.push(line);
+      index += 1;
+      continue;
+    }
+
+    output.push(line);
+    const headerLine = index + 1;
+    const oldTotal = header[2] == null ? 1 : Number(header[2]);
+    const newTotal = header[4] == null ? 1 : Number(header[4]);
+    let oldRemaining = oldTotal;
+    let newRemaining = newTotal;
+    index += 1;
+
+    while (index < lines.length && (oldRemaining > 0 || newRemaining > 0)) {
+      const body = lines[index];
+
+      /*
+       * A new file header or hunk before the current @@ counts are satisfied
+       * means the previous hunk was truncated or its counts were wrong. Do
+       * not consume the next file's `---`/`+++` lines as patch content.
+       */
+      if (
+        /^diff --git\s+/.test(body) ||
+        /^@@\s+-\d/.test(body) ||
+        (/^---\s+\S/.test(body) && /^\+\+\+\s+\S/.test(lines[index + 1] ?? ""))
+      ) {
+        return {
+          text: output.join("\n"),
+          error:
+            `The hunk at line ${headerLine} ended early: expected ${oldRemaining} more old ` +
+            `line(s) and ${newRemaining} more new line(s) before the next file/hunk. ` +
+            "The reply is probably truncated, or the @@ counts are wrong.",
+        };
+      }
+
+      if (body.startsWith("\\")) {
+        output.push(body);
+        index += 1;
+        continue;
+      }
+
+      if (body.startsWith(" ")) {
+        if (oldRemaining <= 0 || newRemaining <= 0) {
+          return {
+            text: output.join("\n"),
+            error:
+              `The hunk at line ${headerLine} has more context lines than its ` +
+              `@@ header declares (expected ${oldTotal} old / ${newTotal} new lines). ` +
+              "The @@ counts are probably wrong.",
+          };
+        }
+
+        output.push(body);
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        index += 1;
+        continue;
+      }
+
+      if (body.startsWith("-")) {
+        if (oldRemaining <= 0) {
+          return {
+            text: output.join("\n"),
+            error:
+              `The hunk at line ${headerLine} has more removed lines than its @@ header ` +
+              `declares (expected ${oldTotal} old lines). The @@ counts are probably wrong.`,
+          };
+        }
+
+        output.push(body);
+        oldRemaining -= 1;
+        index += 1;
+        continue;
+      }
+
+      if (body.startsWith("+")) {
+        if (newRemaining <= 0) {
+          return {
+            text: output.join("\n"),
+            error:
+              `The hunk at line ${headerLine} has more added lines than its @@ header ` +
+              `declares (expected ${newTotal} new lines). The @@ counts are probably wrong.`,
+          };
+        }
+
+        output.push(body);
+        newRemaining -= 1;
+        index += 1;
+        continue;
+      }
+
+      if (body === "") {
+        /*
+         * A blank line inside a hunk is almost always a context line whose
+         * single-space prefix was stripped by the chat client.
+         */
+        output.push(" ");
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        index += 1;
+        continue;
+      }
+
+      return {
+        text: output.join("\n"),
+        error:
+          `The hunk at line ${headerLine} still needed ${oldRemaining} old / ` +
+          `${newRemaining} new line(s), but the next line is not part of a diff ` +
+          `("${body.slice(0, 60)}"). The reply is probably truncated, or the @@ counts are wrong.`,
+      };
+    }
+
+    /*
+     * `\ No newline at end of file` markers belong to the hunk even though
+     * they do not count toward the @@ totals.
+     */
+    while (index < lines.length && lines[index].startsWith("\\")) {
+      output.push(lines[index]);
+      index += 1;
+    }
+
+    if (oldRemaining > 0 || newRemaining > 0) {
+      return {
+        text: output.join("\n"),
+        error:
+          `The hunk at line ${headerLine} ended early: expected ${oldRemaining} more old ` +
+          `line(s) and ${newRemaining} more new line(s). The reply is probably truncated.`,
+      };
+    }
+  }
+
+  return { text: output.join("\n") };
+}
+
 function parseDiffText(
   raw: string,
   fallbackPath: string | undefined,
@@ -886,9 +1190,21 @@ function parseDiffText(
   warnings: PatchWarning[],
 ): void {
   let patches: StructuredPatch[];
+  const normalized = normalizeUnifiedDiff(raw);
+
+  if (normalized.error != null) {
+    warnings.push({
+      message:
+        `Could not apply the unified diff: ${normalized.error} ` +
+        "Regenerate the diff against the current file, or split it into smaller per-file diffs.",
+      raw,
+    });
+
+    return;
+  }
 
   try {
-    patches = parsePatch(raw);
+    patches = parsePatch(normalized.text);
   } catch (error) {
     warnings.push({
       message: `Could not parse the unified diff: ${error instanceof Error ? error.message : String(error)}`,
@@ -907,6 +1223,28 @@ function parseDiffText(
   for (const patch of patches) {
     const oldPath = normalizeDiffPath(patch.oldFileName);
     const newPath = normalizeDiffPath(patch.newFileName);
+    const headerPath = newPath === "/dev/null" ? oldPath : (newPath ?? oldPath);
+
+    /*
+     * A `### File:` heading and the diff headers should name the same file.
+     * A mismatch is usually a model copying the wrong path; skip it rather
+     * than editing a different file than the heading promised.
+     */
+    if (
+      fallbackPath != null &&
+      headerPath != null &&
+      headerPath !== "/dev/null" &&
+      headerPath.toLowerCase() !== fallbackPath.toLowerCase()
+    ) {
+      warnings.push({
+        message:
+          `Diff path mismatch: the heading says ${fallbackPath} but the diff header says ` +
+          `${headerPath}. They must match; the diff was skipped.`,
+        raw,
+      });
+
+      continue;
+    }
 
     if (newPath === "/dev/null" && oldPath != null) {
       edits.push({ kind: "deleteFile", path: oldPath, raw });
@@ -942,6 +1280,32 @@ function looksLikeUnifiedDiff(content: string, fallbackPath: string | undefined)
   }
 
   return fallbackPath != null && HUNK_HEADER.test(first);
+}
+
+/*
+ * Some apps wrap the entire response in one outer fence when copying, which
+ * leaves inner file blocks untouched. Treat such a wrapper as a container and
+ * parse its contents instead of writing the whole wrapper as one file.
+ */
+function looksLikePatchContainer(content: string): boolean {
+  for (const line of content.split("\n")) {
+    if (
+      NO_FENCE_START.test(line) ||
+      parseSearchStart(line) != null ||
+      /^\s*diff --git\s+/.test(line) ||
+      HUNK_HEADER.test(line) ||
+      CODEX_DIRECTIVE.test(line) ||
+      /^\*\*\*\s+Begin Patch/i.test(line) ||
+      XML_OLD.test(line) ||
+      DELETE_FILE_MARKER.test(line) ||
+      explicitMarkerPath(line) != null ||
+      headingPath(line) != null
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function processFence(
@@ -990,8 +1354,30 @@ function processFence(
 
   const language = fence.info.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
 
+  if (language === "delete") {
+    if (fallbackPath == null) {
+      warnings.push({
+        message: "Ignored a delete fence with no `### File: path` heading before it.",
+        raw: content,
+      });
+    } else {
+      edits.push({ kind: "deleteFile", path: fallbackPath, raw: content });
+    }
+
+    return;
+  }
+
   if (language === "diff" || language === "patch") {
     parseDiffText(content, fallbackPath, edits, warnings);
+
+    return;
+  }
+
+  if (fallbackPath == null && looksLikePatchContainer(content)) {
+    const nested = parsePatchDocument(content);
+
+    edits.push(...nested.edits);
+    warnings.push(...nested.warnings);
 
     return;
   }
@@ -1109,6 +1495,27 @@ export function parsePatchDocument(text: string): ParsedPatchDocument {
       continue;
     }
 
+    const deleteMarker = DELETE_FILE_MARKER.exec(line);
+
+    if (deleteMarker != null) {
+      const path = cleanPathCandidate(deleteMarker[1], true);
+
+      if (path != null) {
+        edits.push({ kind: "deleteFile", path, raw: line.trim() });
+        continue;
+      }
+    }
+
+    if (NO_FENCE_START.test(line)) {
+      const block = readNoFenceFileBlock(lines, index);
+
+      if (block != null) {
+        edits.push(block.edit);
+        index = block.nextIndex - 1;
+        continue;
+      }
+    }
+
     const markerPath = explicitMarkerPath(line) ?? headingPath(line);
 
     if (markerPath != null) {
@@ -1176,6 +1583,15 @@ export function parsePatchDocument(text: string): ParsedPatchDocument {
       parseDiffText(collected.raw, currentPath, edits, warnings);
       index = collected.nextIndex - 1;
     }
+  }
+
+  if (fence != null) {
+    warnings.push({
+      message:
+        `Ignored an unclosed code fence (\`${fence.marker}${fence.info}\`). ` +
+        "The reply may have been truncated, or the closing fence was stripped when copying.",
+      raw: [`${fence.marker}${fence.info}`, ...fence.lines.slice(0, 40), fence.marker].join("\n"),
+    });
   }
 
   return {

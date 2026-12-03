@@ -98,6 +98,17 @@ and `navigator.sendBeacon`.
 The blocking is a guardrail, not a security boundary: runtime code shares the extension-host
 worker globals. Treat `trusted` as "I wrote this code" rather than a sandbox.
 
+### Proxy
+
+Set `dataverseIde.proxy.proxyUrl` and enable `dataverseIde.proxy.useForNodeRuntime` to route
+the runtime's network requests through the shared pass-through proxy. This covers user-code
+`fetch` and the Node `http`/`https` shims, which also power common libraries.
+
+The proxy applies only at the `trusted` level (network allowed). Same-origin and non-HTTP URLs
+stay direct, the proxy transport itself is never proxied again, and the opt-in can be enabled
+per workspace. WebSockets, `XMLHttpRequest` and multipart/streaming request bodies are not
+proxied.
+
 ## Sync fs cache
 
 Synchronous `fs` calls (`readFileSync`, `statSync`, `existsSync`, `readdirSync`) are served

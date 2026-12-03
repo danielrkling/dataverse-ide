@@ -12,13 +12,20 @@ import type { CommandContext, ExecResult } from "just-bash";
 import { registerTerminalCommand, type TerminalCommandDisposable } from "../terminal/registry.js";
 
 import {
+  abortMerge,
+  applyStash,
+  clearStashes,
   createCommit,
+  createStash,
+  dropStash,
   fetchRemote,
   getGitRepositorySnapshot,
   getRecentCommits,
   initializeRepository,
   listLocalBranches,
   listRemotes,
+  listStashes,
+  mergeBranch,
   pullRemote,
   pushRemote,
   stageAll,
@@ -46,10 +53,18 @@ Commands:
   log [count]                show recent commits
   branch                     list local branches
   switch <branch>            switch branches
+  merge <branch>             merge a branch into the current branch
+  merge --abort              abort an in-progress merge
+  stash [push] [-m message]  stash tracked changes
+  stash list                 list stash entries
+  stash apply [index]        apply a stash and keep it
+  stash pop [index]          apply a stash and drop it
+  stash drop [index]         drop a stash
+  stash clear                drop all stashes
   init                       initialize a repository
   remote                     list remotes
   fetch [remote]             fetch from a remote
-  pull [remote]              fast-forward pull from a remote
+  pull [remote]              fast-forward or merge from a remote
   push [remote]              push to a remote
   help                       show this help
 `;
@@ -306,6 +321,128 @@ export function registerGitTerminalCommands(
     );
   }
 
+  async function merge(args: string[]): Promise<ExecResult> {
+    if (args[0] === "--abort" || args[0] === "-abort") {
+      await abortMerge(workspaceHandle);
+      await refresh();
+
+      return ok("Merge aborted.\n");
+    }
+
+    if (args[0] == null || args[0].trim().length === 0) {
+      return error("merge requires a branch name (or --abort)");
+    }
+
+    const author = await getCommitAuthor();
+
+    if (author == null) {
+      return error("commit author is not configured");
+    }
+
+    const result = await mergeBranch(workspaceHandle, args[0], {
+      author,
+    });
+
+    await refresh();
+
+    if (result.kind === "conflict") {
+      return ok(
+        "",
+        `git: merge conflicts in ${
+          (result.files ?? []).join(", ") || "one or more files"
+        }; resolve them, stage the files, and commit, or run 'git merge --abort'\n`,
+        1,
+      );
+    }
+
+    if (result.kind === "already-merged") {
+      return ok("Already up to date.\n");
+    }
+
+    if (result.kind === "fast-forward") {
+      return ok(`Fast-forwarded ${result.branch}.\n`);
+    }
+
+    return ok(
+      `Merge made (${(result.oid ?? "").slice(0, 8)}) into ${result.branch}.\n`,
+    );
+  }
+
+  async function stash(args: string[]): Promise<ExecResult> {
+    const first = args[0];
+    const operation = first == null || first.startsWith("-") ? "push" : first;
+
+    if (operation === "push" || operation === "save") {
+      let message = "";
+      const messageIndex = args.findIndex(
+        (argument) => argument === "-m" || argument === "--message",
+      );
+
+      if (messageIndex >= 0) {
+        message = args[messageIndex + 1] ?? "";
+      }
+
+      const author = await getCommitAuthor();
+
+      if (author == null) {
+        return error("commit author is not configured");
+      }
+
+      await createStash(workspaceHandle, {
+        author,
+        message,
+      });
+      await refresh();
+
+      return ok("Saved working directory and index state.\n");
+    }
+
+    if (operation === "list") {
+      const entries = await listStashes(workspaceHandle);
+
+      return ok(
+        entries.map((entry) => entry.label).join("\n") +
+          (entries.length > 0 ? "\n" : ""),
+      );
+    }
+
+    if (
+      operation === "apply" ||
+      operation === "pop" ||
+      operation === "drop"
+    ) {
+      const parsedIndex = Number(args[1] ?? 0);
+      const refIdx = Number.isInteger(parsedIndex) && parsedIndex >= 0 ? parsedIndex : 0;
+
+      if (operation === "drop") {
+        await dropStash(workspaceHandle, refIdx);
+      } else {
+        await applyStash(workspaceHandle, refIdx, {
+          pop: operation === "pop",
+        });
+      }
+
+      await refresh();
+
+      return ok(
+        operation === "drop"
+          ? `Dropped stash@{${refIdx}}.\n`
+          : `${
+              operation === "pop" ? "Popped" : "Applied"
+            } stash@{${refIdx}}.\n`,
+      );
+    }
+
+    if (operation === "clear") {
+      await clearStashes(workspaceHandle);
+      await refresh();
+
+      return ok("Cleared all stashes.\n");
+    }
+
+    return error(`unknown stash operation '${operation}'. Run 'git help'.\n`);
+  }
+
   async function remote(args: string[]): Promise<ExecResult> {
     const remotes = await listRemotes(workspaceHandle);
 
@@ -351,6 +488,12 @@ export function registerGitTerminalCommands(
           case "branch":
             return await branch();
 
+          case "merge":
+            return await merge(rest);
+
+          case "stash":
+            return await stash(rest);
+
           case "switch":
           case "checkout": {
             if (rest[0] == null) {
@@ -386,12 +529,15 @@ export function registerGitTerminalCommands(
             const remoteName = await resolveRemote(rest[0]);
             const result = await pullRemote(workspaceHandle, remoteName, {
               credentialsProvider: requireCredentials(),
-              fastForwardOnly: true,
+              allowMerge: true,
+              getAuthor: getCommitAuthor,
             });
             await refresh();
 
             return ok(
-              `Pulled from '${remoteName}'.${result.fetchedRef != null ? ` ${result.fetchedRef}` : ""}\n`,
+              `Pulled from '${remoteName}'${
+                result.strategy === "merge" ? " (merged)" : ""
+              }.${result.fetchedRef != null ? ` ${result.fetchedRef}` : ""}\n`,
             );
           }
 

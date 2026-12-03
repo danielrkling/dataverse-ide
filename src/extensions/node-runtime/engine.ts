@@ -27,6 +27,8 @@ import {
   type NodeFsCacheMode,
 } from "./fsCache.js";
 import { blockNetworkAccess } from "./networkGate.js";
+import { installProxyFetch } from "./proxyFetch.js";
+import { isProxyConfigured, readProxySettings } from "../proxy/settings.js";
 
 export type DirectNodeRunOptions = {
   /** Workspace-relative cwd used for relative entry paths and process.cwd(). */
@@ -125,6 +127,11 @@ export function createDirectNodeEngine(
     const level = options.level ?? "trusted";
     const permissions = permissionsForLevel(level);
     const fsCache = options.fsCache ?? DEFAULT_NODE_FS_CACHE;
+    const proxySettings = readProxySettings(vscode, rootUri);
+    const useProxy =
+      permissions.network === "allowed" &&
+      proxySettings.useForNodeRuntime &&
+      isProxyConfigured(proxySettings.proxyUrl);
 
     if (options.signal?.aborted === true) {
       return 130;
@@ -269,19 +276,24 @@ export function createDirectNodeEngine(
       },
     });
 
-    if (permissions.network === "blocked") {
+    if (permissions.network === "blocked" || useProxy) {
       /*
        * esbuild-wasm fetches its gzip wasm asset on first transform. Warm
-       * the shared instance before installing the network guard, so
+       * the shared instance before installing the network guard or proxy, so
        * TypeScript/JSX transpilation still works at workspace level while
-       * user code keeps its network block.
+       * user code keeps its network policy.
        */
       const { ensureEsbuildCompilerReady } = await import("../esbuild/compiler.js");
 
       await ensureEsbuildCompilerReady();
     }
 
+    const proxyGuard = useProxy ? installProxyFetch(proxySettings.proxyUrl) : undefined;
     const networkGuard = permissions.network === "blocked" ? blockNetworkAccess() : undefined;
+
+    if (useProxy) {
+      log("[node] Network requests are routed through the configured proxy.");
+    }
 
     let exitCode = 0;
 
@@ -339,6 +351,7 @@ export function createDirectNodeEngine(
       }
 
       networkGuard?.restore();
+      proxyGuard?.restore();
 
       /*
        * Keep the loader alive for pending dynamic imports and timers; it is

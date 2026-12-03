@@ -35,6 +35,7 @@ import type { ExtensionContext, IdeExtension } from "../api.js";
 
 const COMMAND_FLATTEN_SELECTED = "dataverseIde.flatten.selected";
 const COMMAND_FLATTEN_CONFIGURED = "dataverseIde.flatten.configured";
+const COMMAND_FLATTEN_COPY_CONFIGURED = "dataverseIde.flatten.copyConfigured";
 
 const SETTING_NAME = "name";
 const SETTING_INCLUDE = "include";
@@ -127,6 +128,19 @@ type ConfiguredRequest = {
   configuration?: string;
   interactive: boolean;
 };
+
+type ConfiguredRunResult =
+  | {
+      mode: "write";
+      configuration: string;
+      files: number;
+      path: string;
+    }
+  | {
+      mode: "clipboard";
+      configuration: string;
+      files: number;
+    };
 
 /*
  * The configured command is used from the palette (interactive) and from the
@@ -960,6 +974,216 @@ async function resolveConfiguredIncludes(
   return { sources, problems };
 }
 
+/*
+ * Shared by the write and clipboard variants of the configured command:
+ * choose a configuration, resolve its includes, collect the files, then either
+ * write the bundle or put the same text on the clipboard.
+ */
+async function runConfiguredFlatten(
+  vscode: typeof vscodeType,
+  workspaceRootUri: vscodeType.Uri,
+  outputChannel: vscodeType.OutputChannel,
+  request: unknown,
+  mode: "write" | "clipboard",
+): Promise<ConfiguredRunResult | undefined> {
+  const configuredRequest = parseConfiguredRequest(request);
+  const configurations = listFlattenConfigurations(vscode, workspaceRootUri);
+
+  for (const problem of configurations.problems) {
+    outputChannel.appendLine(`[flatten] ${problem}`);
+  }
+
+  const baseAvailable = configurations.base.settings.include.length > 0;
+  const candidates: FlattenConfiguration[] = [];
+
+  if (baseAvailable) {
+    candidates.push(configurations.base);
+  }
+
+  candidates.push(...configurations.profiles.values());
+
+  const findConfiguration = (key: string): FlattenConfiguration | undefined => {
+    const profile = configurations.profiles.get(key);
+
+    if (profile != null) {
+      return profile;
+    }
+
+    return key === BASE_CONFIGURATION_KEY && baseAvailable ? configurations.base : undefined;
+  };
+
+  let selected: FlattenConfiguration | undefined;
+
+  if (configuredRequest.configuration != null) {
+    selected = findConfiguration(configuredRequest.configuration);
+
+    if (selected == null) {
+      await vscode.window.showWarningMessage(
+        `Flatten: unknown configuration "${configuredRequest.configuration}".` +
+          (candidates.length > 0
+            ? ` Available: ${candidates.map((candidate) => candidate.key).join(", ")}.`
+            : ""),
+      );
+
+      return;
+    }
+  } else if (configurations.profiles.size === 0) {
+    selected = configurations.base;
+  } else if (!configuredRequest.interactive) {
+    const defaultKey = configurations.defaultConfiguration;
+
+    if (defaultKey != null) {
+      selected = findConfiguration(defaultKey);
+    }
+
+    if (selected == null && configurations.profiles.size === 1) {
+      selected = configurations.profiles.values().next().value;
+    }
+
+    if (selected == null) {
+      await vscode.window.showWarningMessage(
+        "Flatten: multiple configurations; use `flatten --config <name>` or set " +
+          `"${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}". Available: ` +
+          `${candidates.map((candidate) => candidate.key).join(", ")}.`,
+      );
+
+      return;
+    }
+  } else if (candidates.length === 1) {
+    selected = candidates[0];
+  } else {
+    const ordered = [...candidates];
+    const defaultKey = configurations.defaultConfiguration;
+
+    if (defaultKey != null) {
+      const index = ordered.findIndex((candidate) => candidate.key === defaultKey);
+
+      if (index > 0) {
+        ordered.unshift(...ordered.splice(index, 1));
+      }
+    }
+
+    const picked = await vscode.window.showQuickPick(
+      ordered.map((candidate) => ({
+        label: candidate.key,
+        description:
+          candidate === configurations.base
+            ? "top-level dataverseIde.flatten.*"
+            : candidate.settings.include.slice(0, 2).join(", "),
+        detail:
+          mode === "write"
+            ? `writes ${
+                resolveOutputTarget(
+                  candidate.settings.outputSegments,
+                  candidate.settings.name,
+                  DEFAULT_CONFIGURED_NAME,
+                ).relativePath
+              }`
+            : `copies ${candidate.settings.include.slice(0, 3).join(", ")}`,
+        configuration: candidate,
+      })),
+      {
+        title:
+          mode === "clipboard" ? "Flatten: Copy configuration" : "Flatten: Choose a configuration",
+      },
+    );
+
+    if (picked == null) {
+      return;
+    }
+
+    selected = picked.configuration;
+  }
+
+  if (selected == null) {
+    selected = configurations.base;
+  }
+
+  if (selected.settings.include.length === 0) {
+    const settingHint =
+      selected.key === BASE_CONFIGURATION_KEY
+        ? `"${CONFIG_SECTION}.${SETTING_INCLUDE}"`
+        : `"${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include" ` +
+          "(or a top-level include)";
+
+    await vscode.window.showWarningMessage(
+      `Flatten: set ${settingHint} to at least one workspace-relative file or folder.`,
+    );
+
+    return;
+  }
+
+  const resolved = await resolveConfiguredIncludes(
+    vscode,
+    workspaceRootUri,
+    selected.settings.include,
+  );
+
+  for (const problem of resolved.problems) {
+    outputChannel.appendLine(`[flatten] ${problem}`);
+  }
+
+  if (resolved.sources.length === 0) {
+    await vscode.window.showWarningMessage(
+      `Flatten: no valid paths or globs in "${
+        selected.key === BASE_CONFIGURATION_KEY
+          ? `${CONFIG_SECTION}.${SETTING_INCLUDE}`
+          : `${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include`
+      }".`,
+    );
+
+    return;
+  }
+
+  const target = resolveOutputTarget(
+    selected.settings.outputSegments,
+    selected.settings.name,
+    DEFAULT_CONFIGURED_NAME,
+  );
+  const result = await collectSections(
+    vscode,
+    workspaceRootUri,
+    resolved.sources,
+    selected.settings,
+    outputChannel,
+    new Set([target.relativePath]),
+  );
+
+  if (result.files.length === 0) {
+    await vscode.window.showWarningMessage(
+      "Flatten: no readable text files in the configured includes.",
+    );
+
+    return;
+  }
+
+  if (mode === "clipboard") {
+    await vscode.env.clipboard.writeText(bundleMarkdown(result, selected.settings));
+    outputChannel.appendLine(
+      `[flatten] copied ${result.included} file(s) from "${selected.key}" to the clipboard.`,
+    );
+
+    if (configuredRequest.interactive) {
+      void vscode.window.showInformationMessage(
+        `Flatten: copied ${result.included} file(s) from "${selected.key}" to the clipboard.`,
+      );
+    }
+
+    return { mode, configuration: selected.key, files: result.included };
+  }
+
+  const path = await writeBundle(
+    vscode,
+    workspaceRootUri,
+    target,
+    result,
+    selected.settings,
+    outputChannel,
+  );
+
+  return { mode, configuration: selected.key, files: result.included, path };
+}
+
 export default {
   id: "flatten",
 
@@ -978,6 +1202,10 @@ export default {
         {
           command: COMMAND_FLATTEN_CONFIGURED,
           title: "Flatten: Combine Configured Files into Markdown",
+        },
+        {
+          command: COMMAND_FLATTEN_COPY_CONFIGURED,
+          title: "Flatten: Copy Configured Files to Clipboard",
         },
       ],
       configuration: {
@@ -1290,179 +1518,30 @@ export default {
     const flattenConfiguredCommand = vscode.commands.registerCommand(
       COMMAND_FLATTEN_CONFIGURED,
       async (request?: unknown) => {
-        const configuredRequest = parseConfiguredRequest(request);
-        const configurations = listFlattenConfigurations(vscode, context.workspaceRootUri);
-
-        for (const problem of configurations.problems) {
-          outputChannel.appendLine(`[flatten] ${problem}`);
-        }
-
-        const baseAvailable = configurations.base.settings.include.length > 0;
-        const candidates: FlattenConfiguration[] = [];
-
-        if (baseAvailable) {
-          candidates.push(configurations.base);
-        }
-
-        candidates.push(...configurations.profiles.values());
-
-        const findConfiguration = (key: string): FlattenConfiguration | undefined => {
-          const profile = configurations.profiles.get(key);
-
-          if (profile != null) {
-            return profile;
-          }
-
-          return key === BASE_CONFIGURATION_KEY && baseAvailable ? configurations.base : undefined;
-        };
-
-        let selected: FlattenConfiguration | undefined;
-
-        if (configuredRequest.configuration != null) {
-          selected = findConfiguration(configuredRequest.configuration);
-
-          if (selected == null) {
-            await vscode.window.showWarningMessage(
-              `Flatten: unknown configuration "${configuredRequest.configuration}".` +
-                (candidates.length > 0
-                  ? ` Available: ${candidates.map((candidate) => candidate.key).join(", ")}.`
-                  : ""),
-            );
-
-            return;
-          }
-        } else if (configurations.profiles.size === 0) {
-          selected = configurations.base;
-        } else if (!configuredRequest.interactive) {
-          const defaultKey = configurations.defaultConfiguration;
-
-          if (defaultKey != null) {
-            selected = findConfiguration(defaultKey);
-          }
-
-          if (selected == null && configurations.profiles.size === 1) {
-            selected = configurations.profiles.values().next().value;
-          }
-
-          if (selected == null) {
-            await vscode.window.showWarningMessage(
-              "Flatten: multiple configurations; use `flatten --config <name>` or set " +
-                `"${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}". Available: ` +
-                `${candidates.map((candidate) => candidate.key).join(", ")}.`,
-            );
-
-            return;
-          }
-        } else if (candidates.length === 1) {
-          selected = candidates[0];
-        } else {
-          const ordered = [...candidates];
-          const defaultKey = configurations.defaultConfiguration;
-
-          if (defaultKey != null) {
-            const index = ordered.findIndex((candidate) => candidate.key === defaultKey);
-
-            if (index > 0) {
-              ordered.unshift(...ordered.splice(index, 1));
-            }
-          }
-
-          const picked = await vscode.window.showQuickPick(
-            ordered.map((candidate) => ({
-              label: candidate.key,
-              description:
-                candidate === configurations.base
-                  ? "top-level dataverseIde.flatten.*"
-                  : candidate.settings.include.slice(0, 2).join(", "),
-              detail: `writes ${
-                resolveOutputTarget(
-                  candidate.settings.outputSegments,
-                  candidate.settings.name,
-                  DEFAULT_CONFIGURED_NAME,
-                ).relativePath
-              }`,
-              configuration: candidate,
-            })),
-            { title: "Flatten: Choose a configuration" },
-          );
-
-          if (picked == null) {
-            return;
-          }
-
-          selected = picked.configuration;
-        }
-
-        if (selected == null) {
-          selected = configurations.base;
-        }
-
-        if (selected.settings.include.length === 0) {
-          const settingHint =
-            selected.key === BASE_CONFIGURATION_KEY
-              ? `"${CONFIG_SECTION}.${SETTING_INCLUDE}"`
-              : `"${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include" ` +
-                "(or a top-level include)";
-
-          await vscode.window.showWarningMessage(
-            `Flatten: set ${settingHint} to at least one workspace-relative file or folder.`,
-          );
-
-          return;
-        }
-
-        const resolved = await resolveConfiguredIncludes(
+        const result = await runConfiguredFlatten(
           vscode,
           context.workspaceRootUri,
-          selected.settings.include,
-        );
-
-        for (const problem of resolved.problems) {
-          outputChannel.appendLine(`[flatten] ${problem}`);
-        }
-
-        if (resolved.sources.length === 0) {
-          await vscode.window.showWarningMessage(
-            `Flatten: no valid paths or globs in "${
-              selected.key === BASE_CONFIGURATION_KEY
-                ? `${CONFIG_SECTION}.${SETTING_INCLUDE}`
-                : `${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}.${selected.key}.include`
-            }".`,
-          );
-
-          return;
-        }
-
-        const target = resolveOutputTarget(
-          selected.settings.outputSegments,
-          selected.settings.name,
-          DEFAULT_CONFIGURED_NAME,
-        );
-        const result = await collectSections(
-          vscode,
-          context.workspaceRootUri,
-          resolved.sources,
-          selected.settings,
           outputChannel,
-          new Set([target.relativePath]),
+          request,
+          "write",
         );
 
-        if (result.files.length === 0) {
-          await vscode.window.showWarningMessage(
-            "Flatten: no readable text files in the configured includes.",
-          );
+        return result?.mode === "write" ? result.path : undefined;
+      },
+    );
 
-          return;
-        }
-
-        return writeBundle(
+    const flattenCopyConfiguredCommand = vscode.commands.registerCommand(
+      COMMAND_FLATTEN_COPY_CONFIGURED,
+      async (request?: unknown) => {
+        const result = await runConfiguredFlatten(
           vscode,
           context.workspaceRootUri,
-          target,
-          result,
-          selected.settings,
           outputChannel,
+          request,
+          "clipboard",
         );
+
+        return result?.mode === "clipboard" ? result.files : undefined;
       },
     );
 
@@ -1474,6 +1553,7 @@ export default {
       dispose() {
         flattenCommand.dispose();
         flattenConfiguredCommand.dispose();
+        flattenCopyConfiguredCommand.dispose();
         terminalCommand.dispose();
       },
     };

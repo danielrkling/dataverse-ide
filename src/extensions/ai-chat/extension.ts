@@ -4,6 +4,7 @@ import { getService } from "@codingame/monaco-vscode-api";
 import { IViewsService } from "@codingame/monaco-vscode-api/vscode/vs/workbench/services/views/common/viewsService.service";
 
 import { contributeExtensionManifest } from "../api.js";
+import { CONFIG_SECTION as PROXY_CONFIG_SECTION } from "../proxy/settings.js";
 
 import { CHAT_VIEW_ID, registerChatPanel } from "./chatPanel.js";
 import { openChatEditor, registerChatEditor } from "./chatEditor.js";
@@ -203,15 +204,6 @@ export default {
             markdownDescription:
               "Optional Azure OpenAI `api-version` query parameter. When set, the key is sent " +
               "in the `api-key` header instead of `Authorization: Bearer`.",
-          },
-          [`${CONFIG_SECTION}.proxyUrl`]: {
-            type: "string",
-            default: "",
-            scope: "window",
-            markdownDescription:
-              "Optional pass-through proxy URL, for example a Power Automate HTTP flow. " +
-              "Requests are sent as `{ url, method, headers, body }` and the proxy must return " +
-              "the upstream JSON response. When set, responses are non-streaming.",
           },
           [`${CONFIG_SECTION}.model`]: {
             type: "string",
@@ -513,7 +505,10 @@ export default {
     });
 
     const configurationWatcher = vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration(CONFIG_SECTION)) {
+      if (
+        event.affectsConfiguration(CONFIG_SECTION) ||
+        event.affectsConfiguration(PROXY_CONFIG_SECTION)
+      ) {
         controller.refresh();
       }
     });

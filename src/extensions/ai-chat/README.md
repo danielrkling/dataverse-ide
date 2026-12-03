@@ -12,7 +12,7 @@ service. The **AI Chat** extension provides:
 - Markdown rendering with TanStack Markdown and syntax highlighting with
   TanStack Highlight;
 - chat history stored in the shared `dataverse-ide` IndexedDB database;
-- commands and settings for the endpoint, model, proxy, and API key.
+- commands and settings for the endpoint, model, and API key.
 
 No Copilot sign-in, chat session, or language-model provider is involved.
 
@@ -97,7 +97,13 @@ a browser-facing proxy on its own:
 Put an Azure Function, API Management, or another server-side proxy in front for
 CORS/auth, and have that call the flow or the provider directly.
 
-Set **Proxy URL** to the browser-facing endpoint. The extension sends:
+Set **`dataverseIde.proxy.proxyUrl`** to the browser-facing endpoint and enable
+**`dataverseIde.proxy.useForAiChat`**. The proxy is shared with the Git
+extension; see the **Dataverse IDE Proxy** extension README for the envelope,
+binary-body handling, and Power Automate caveats. The old
+`dataverseIde.ai-chat.proxyUrl` setting is still read as a fallback for the URL.
+
+The extension sends:
 
 ```jsonc
 {

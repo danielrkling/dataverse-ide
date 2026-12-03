@@ -4,7 +4,8 @@
  * Selected paths are converted to workspace URIs and handed to the same
  * command the explorer context menu uses. With no paths (or `--configured`)
  * the default configured sources are used; `--config <name>` runs a named
- * configuration from settings.
+ * configuration from settings, and `--copy` puts the configured text on the
+ * clipboard instead of writing a file.
  */
 
 import type * as vscodeType from "vscode";
@@ -24,6 +25,7 @@ Combine files into a markdown bundle written to the workspace.
   flatten <path...>         combine the given files or folders
   flatten --configured      use the default configuration from settings
   flatten --config <name>   use a named configuration
+  flatten --copy            copy the configured bundle to the clipboard
   flatten --list            list named configurations
   flatten --help            show this help
 `;
@@ -96,6 +98,7 @@ export function registerFlattenTerminalCommands(
         }
 
         let configured = false;
+        let copy = false;
         let list = false;
         let configName: string | undefined;
         const paths: string[] = [];
@@ -105,6 +108,11 @@ export function registerFlattenTerminalCommands(
 
           if (arg === "--configured" || arg === "-c") {
             configured = true;
+            continue;
+          }
+
+          if (arg === "--copy") {
+            copy = true;
             continue;
           }
 
@@ -150,6 +158,23 @@ export function registerFlattenTerminalCommands(
 
         if (list) {
           return listConfigurations(vscode, rootUri);
+        }
+
+        if (copy) {
+          if (paths.length > 0) {
+            return error("--copy does not accept paths; use --config <name> to choose a bundle.");
+          }
+
+          const files = await vscode.commands.executeCommand<number>(
+            "dataverseIde.flatten.copyConfigured",
+            configName != null
+              ? { configuration: configName, interactive: false }
+              : { interactive: false },
+          );
+
+          return files == null
+            ? error("no bundle was copied (see the flatten output channel).")
+            : ok(`flatten: copied ${files} file(s) to the clipboard.\n`);
         }
 
         if (configName != null || configured || paths.length === 0) {

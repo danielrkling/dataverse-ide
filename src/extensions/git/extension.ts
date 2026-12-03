@@ -6,15 +6,22 @@ import { registerExtensionIcon, withExtensionIcon } from "../icons.js";
 import { EXTENSION_README_PATH } from "../shared/readme.js";
 
 import {
+  abortMerge,
   addRemote,
+  applyStash,
   cloneRepository,
+  configureGitHttpClient,
   configureGitMetadataDirectoryName,
   createBranch,
   createCommit,
+  clearStashes,
+  createStash,
   deleteLocalBranch,
   deleteRemote,
   fetchRemote,
   discardPaths,
+  dropStash,
+  listStashes,
   listRemoteBranches,
   createBranchFrom,
   getCurrentBranchName,
@@ -22,11 +29,13 @@ import {
   getGitPathEntry,
   getGitMetadataDirectoryName,
   getHeadCommit,
+  getMergeState,
   getRecentCommits,
   getSyncStatus,
   initializeRepository,
   listLocalBranches,
   listRemotes,
+  mergeBranch,
   pullRemote,
   pushRemote,
   readBlobAt,
@@ -34,6 +43,7 @@ import {
   restoreFileFromCommit,
   checkoutCommit,
   readWorkdirFile,
+  resolveConflict,
   stageAll,
   stageExactContent,
   stagePaths,
@@ -55,6 +65,9 @@ import {
   type GitCredentialPrompt,
 } from "./credentials.js";
 import { registerGitTerminalCommands } from "./terminal.js";
+
+import { createProxyHttp } from "../proxy/http.js";
+import { isProxyConfigured, readProxySettings } from "../proxy/settings.js";
 
 import { detectLineDiff, selectiveMerge, splitLines } from "./lineMerge.js";
 
@@ -81,6 +94,9 @@ function getStatusIcon(status: GitFileStatus): string {
     case "modified-and-staged":
       return "diff-modified";
 
+    case "conflicted":
+      return "warning";
+
     case "clean":
       return "circle-large-outline";
   }
@@ -105,6 +121,9 @@ function getStatusTooltip(status: GitFileStatus): string {
 
     case "modified":
       return "Modified";
+
+    case "conflicted":
+      return "Conflicted";
 
     case "clean":
       return "Clean";
@@ -134,6 +153,10 @@ const EXPLORER_DECORATIONS: readonly [
   check: (status: GitFileStatus) => boolean,
   decoration: ExplorerDecoration,
 ][] = [
+  [
+    (status) => status === "conflicted",
+    { badge: "!", colorId: "gitDecoration.conflictingResourceForeground" },
+  ],
   [
     (status) => status === "deleted-and-staged",
     { badge: "D", colorId: "gitDecoration.stagedResourceForeground" },
@@ -176,7 +199,7 @@ function createResourceState(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
   entry: GitTreeEntry,
-  group: "changes" | "staged",
+  group: "changes" | "staged" | "merge" | "untracked",
 ): vscodeType.SourceControlResourceState {
   const resourceUri = toResourceUri(vscode, rootUri, entry.path);
   const deleted = isDeletedStatus(entry.status);
@@ -186,18 +209,24 @@ function createResourceState(
    * modified file is clicked in Source Control; untracked/added files open
    * the file itself, deleted files cannot be opened at all.
    */
-  const opensAsDiff = entry.status === "modified" || entry.status === "modified-and-staged";
+  const opensAsDiff =
+    entry.status === "modified" ||
+    entry.status === "modified-and-staged" ||
+    entry.status === "conflicted";
 
   /*
    * A status-based context value (exposed as the `scmResourceState` when
    * clause context key by the SCM view) supports status-sensitive menus,
    * like the real Git extension's deleted-file handling.
    */
-  const contextValue = deleted
-    ? `dataverseGit.${entry.status}`
-    : entry.status === "untracked"
-      ? "dataverseGit.untracked"
-      : `dataverseGit.${group}`;
+  const contextValue =
+    entry.status === "conflicted"
+      ? "dataverseGit.conflicted"
+      : deleted
+        ? `dataverseGit.${entry.status}`
+        : entry.status === "untracked"
+          ? "dataverseGit.untracked"
+          : `dataverseGit.${group}`;
 
   return {
     resourceUri,
@@ -358,6 +387,16 @@ export async function installDataverseGitExtension(
             highContrastLight: "#347433",
           },
         },
+        {
+          id: "gitDecoration.conflictingResourceForeground",
+          description: "Explorer decorations: merge conflicts",
+          defaults: {
+            dark: "#E4676B",
+            light: "#AD0707",
+            highContrast: "#E4676B",
+            highContrastLight: "#AD0707",
+          },
+        },
       ],
       configuration: {
         title: "Git",
@@ -373,6 +412,18 @@ export async function installDataverseGitExtension(
             default: "",
             description:
               "Git commit author email address. Set together with authorName to skip the author prompts.",
+          },
+          "dataverseIde.git.untrackedChanges": {
+            type: "string",
+            enum: ["mixed", "separate", "hidden"],
+            enumDescriptions: [
+              "Show untracked files together with changed files.",
+              "Show untracked files in their own Untracked Changes group.",
+              "Hide untracked files from Source Control.",
+            ],
+            default: "mixed",
+            description:
+              "Controls how untracked files are shown in the Source Control view.",
           },
           "dataverseIde.git.autoFetchMinutes": {
             type: "number",
@@ -415,6 +466,37 @@ export async function installDataverseGitExtension(
         {
           command: "dataverseGit.commitAmend",
           title: "Git: Commit (Amend Last Commit)",
+        },
+        {
+          command: "dataverseGit.stash",
+          title: "Git: Stash Changes…",
+        },
+        {
+          command: "dataverseGit.stashApply",
+          title: "Git: Apply Stash…",
+        },
+        {
+          command: "dataverseGit.stashPop",
+          title: "Git: Pop Stash…",
+        },
+        {
+          command: "dataverseGit.stashDrop",
+          title: "Git: Drop Stash…",
+        },
+        {
+          command: "dataverseGit.acceptCurrent",
+          title: "Git: Accept Current Change",
+          icon: "$(arrow-left)",
+        },
+        {
+          command: "dataverseGit.acceptIncoming",
+          title: "Git: Accept Incoming Change",
+          icon: "$(arrow-right)",
+        },
+        {
+          command: "dataverseGit.markResolved",
+          title: "Git: Mark Conflict Resolved",
+          icon: "$(check)",
         },
         {
           command: "dataverseGit.addToGitignore",
@@ -465,6 +547,14 @@ export async function installDataverseGitExtension(
         {
           command: "dataverseGit.deleteBranch",
           title: "Git: Delete Branch",
+        },
+        {
+          command: "dataverseGit.mergeBranch",
+          title: "Git: Merge Branch into Current…",
+        },
+        {
+          command: "dataverseGit.abortMerge",
+          title: "Git: Abort Merge",
         },
         {
           command: "dataverseGit.showHistory",
@@ -533,12 +623,27 @@ export async function installDataverseGitExtension(
           },
           {
             command: "dataverseGit.openChanges",
-            when: "scmProvider == dataverseGit && scmResourceState == changes || scmProvider == dataverseGit && scmResourceState == staged",
+            when: "scmProvider == dataverseGit && scmResourceState == changes || scmProvider == dataverseGit && scmResourceState == staged || scmProvider == dataverseGit && scmResourceGroup == merge",
             group: "navigation@1",
           },
           {
+            command: "dataverseGit.acceptCurrent",
+            when: "scmProvider == dataverseGit && scmResourceGroup == merge",
+            group: "inline@1",
+          },
+          {
+            command: "dataverseGit.acceptIncoming",
+            when: "scmProvider == dataverseGit && scmResourceGroup == merge",
+            group: "inline@2",
+          },
+          {
+            command: "dataverseGit.markResolved",
+            when: "scmProvider == dataverseGit && scmResourceGroup == merge",
+            group: "inline@3",
+          },
+          {
             command: "dataverseGit.stage",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes && scmResourceState != untracked",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "inline@1",
           },
           {
@@ -548,12 +653,12 @@ export async function installDataverseGitExtension(
           },
           {
             command: "dataverseGit.discard",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "inline@2",
           },
           {
             command: "dataverseGit.addToGitignore",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes && scmResourceState == untracked",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked) && scmResourceState == untracked",
             group: "inline@3",
           },
           {
@@ -570,22 +675,22 @@ export async function installDataverseGitExtension(
              * directly on the group header row in the SCM tree.
              */
             command: "dataverseGit.stageAll",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "inline@1",
           },
           {
             command: "dataverseGit.discardAll",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "inline@2",
           },
           {
             command: "dataverseGit.stageAll",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "1_modification@1",
           },
           {
             command: "dataverseGit.addToGitignore",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes && scmResourceState == untracked",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked) && scmResourceState == untracked",
             group: "1_modification@2",
           },
           /*
@@ -594,7 +699,7 @@ export async function installDataverseGitExtension(
            */
           {
             command: "dataverseGit.discardAll",
-            when: "scmProvider == dataverseGit && scmResourceGroup == changes",
+            when: "scmProvider == dataverseGit && (scmResourceGroup == changes || scmResourceGroup == untracked)",
             group: "2_destructive",
           },
           {
@@ -689,6 +794,26 @@ export async function installDataverseGitExtension(
             group: "2_commit",
           },
           {
+            command: "dataverseGit.stash",
+            when: "!dataverseGit.mergeInProgress",
+            group: "2_stash",
+          },
+          {
+            command: "dataverseGit.stashApply",
+            when: "!dataverseGit.mergeInProgress",
+            group: "2_stash",
+          },
+          {
+            command: "dataverseGit.stashPop",
+            when: "!dataverseGit.mergeInProgress",
+            group: "2_stash",
+          },
+          {
+            command: "dataverseGit.stashDrop",
+            when: "!dataverseGit.mergeInProgress",
+            group: "2_stash",
+          },
+          {
             command: "dataverseGit.createBranch",
             group: "3_branch",
           },
@@ -698,6 +823,16 @@ export async function installDataverseGitExtension(
           },
           {
             command: "dataverseGit.deleteBranch",
+            group: "3_branch",
+          },
+          {
+            command: "dataverseGit.mergeBranch",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
+            group: "3_branch",
+          },
+          {
+            command: "dataverseGit.abortMerge",
+            when: "dataverseGit.mergeInProgress",
             group: "3_branch",
           },
           {
@@ -763,6 +898,14 @@ export async function installDataverseGitExtension(
             when: "dataverseGit.isRepository",
           },
           {
+            command: "dataverseGit.mergeBranch",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
+          },
+          {
+            command: "dataverseGit.abortMerge",
+            when: "dataverseGit.mergeInProgress",
+          },
+          {
             command: "dataverseGit.showHistory",
             when: "dataverseGit.isRepository",
           },
@@ -785,6 +928,22 @@ export async function installDataverseGitExtension(
           {
             command: "dataverseGit.commitAmend",
             when: "dataverseGit.isRepository",
+          },
+          {
+            command: "dataverseGit.stash",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
+          },
+          {
+            command: "dataverseGit.stashApply",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
+          },
+          {
+            command: "dataverseGit.stashPop",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
+          },
+          {
+            command: "dataverseGit.stashDrop",
+            when: "dataverseGit.isRepository && !dataverseGit.mergeInProgress",
           },
           {
             command: "dataverseGit.addToGitignore",
@@ -830,15 +989,40 @@ export async function installDataverseGitExtension(
     configureGitMetadataDirectoryName(config.get<string>("metadataDirectoryName", ".git"));
   }
 
+  function configureProxy(): void {
+    const { proxyUrl, useForGit } = readProxySettings(vscode, rootUri);
+
+    configureGitHttpClient(
+      useForGit && isProxyConfigured(proxyUrl) ? createProxyHttp(proxyUrl) : undefined,
+    );
+  }
+
   configureMetadataDirectory();
+  configureProxy();
 
   const sourceControl = vscode.scm.createSourceControl("dataverseGit", "Git", rootUri);
 
-  const changesGroup = sourceControl.createResourceGroup("changes", "Changes");
+  /*
+   * Group order mirrors desktop VS Code: Merge Changes, Staged Changes,
+   * Changes, Untracked Changes. Empty groups are hidden unless the user has
+   * expanded them.
+   */
+  const conflictsGroup = sourceControl.createResourceGroup("merge", "Merge Changes");
 
   const stagedGroup = sourceControl.createResourceGroup("staged", "Staged Changes");
 
-  sourceControl.inputBox.placeholder = "Enter a commit message to commit staged changes.";
+  const changesGroup = sourceControl.createResourceGroup("changes", "Changes");
+
+  const untrackedGroup = sourceControl.createResourceGroup(
+    "untracked",
+    "Untracked Changes",
+  );
+
+  for (const group of [conflictsGroup, stagedGroup, changesGroup, untrackedGroup]) {
+    group.hideWhenEmpty = true;
+  }
+
+  sourceControl.inputBox.placeholder = "Message (press Ctrl+Enter to commit)";
 
   /*
    * Mirror desktop VS Code: changed files get colored letter badges in the
@@ -979,13 +1163,37 @@ export async function installDataverseGitExtension(
      * normal Git/VS Code behavior: one version is staged and another remains
      * modified in the working tree.
      */
-    const changedEntries = snapshot.entries.filter(
-      (entry) => entry.changed || entry.status === "untracked" || entry.status === "deleted",
+    const untrackedMode = vscode.workspace
+      .getConfiguration("dataverseIde.git", rootUri)
+      .get<"mixed" | "separate" | "hidden">("untrackedChanges", "mixed");
+
+    const conflictedEntries = snapshot.entries.filter(
+      (entry) => entry.status === "conflicted",
     );
 
-    const stagedEntries = snapshot.entries.filter((entry) => entry.staged);
+    const conflictPaths = new Set(conflictedEntries.map((entry) => entry.path));
 
-    changesGroup.resourceStates = changedEntries.map((entry) =>
+    const changedEntries = snapshot.entries.filter(
+      (entry) =>
+        !conflictPaths.has(entry.path) &&
+        (entry.changed || entry.status === "untracked" || entry.status === "deleted"),
+    );
+
+    const stagedEntries = snapshot.entries.filter(
+      (entry) => !conflictPaths.has(entry.path) && entry.staged,
+    );
+
+    const untrackedEntries =
+      untrackedMode === "separate"
+        ? changedEntries.filter((entry) => entry.status === "untracked")
+        : [];
+
+    const visibleChangedEntries =
+      untrackedMode === "mixed"
+        ? changedEntries
+        : changedEntries.filter((entry) => entry.status !== "untracked");
+
+    changesGroup.resourceStates = visibleChangedEntries.map((entry) =>
       createResourceState(vscode, rootUri, entry, "changes"),
     );
 
@@ -993,15 +1201,36 @@ export async function installDataverseGitExtension(
       createResourceState(vscode, rootUri, entry, "staged"),
     );
 
-    sourceControl.count = changesGroup.resourceStates.length + stagedGroup.resourceStates.length;
+    conflictsGroup.resourceStates = conflictedEntries.map((entry) =>
+      createResourceState(vscode, rootUri, entry, "merge"),
+    );
+
+    untrackedGroup.resourceStates = untrackedEntries.map((entry) =>
+      createResourceState(vscode, rootUri, entry, "untracked"),
+    );
+
+    sourceControl.count = new Set(
+      [
+        ...visibleChangedEntries,
+        ...stagedEntries,
+        ...conflictedEntries,
+        ...untrackedEntries,
+      ].map((entry) => entry.path),
+    ).size;
 
     /*
      * Keep the Explorer decoration cache in sync with the index snapshot.
      */
     decorationStatuses.clear();
 
+    for (const entry of conflictedEntries) {
+      decorationStatuses.set(entry.path, "conflicted");
+    }
+
     for (const entry of new Map(changedEntries.map((entry) => [entry.path, entry.status]))) {
-      decorationStatuses.set(entry[0], entry[1]);
+      if (!decorationStatuses.has(entry[0])) {
+        decorationStatuses.set(entry[0], entry[1]);
+      }
     }
 
     for (const entry of stagedEntries) {
@@ -1058,10 +1287,28 @@ export async function installDataverseGitExtension(
         snapshot.isRepository,
       );
 
+      let mergeInProgress = false;
+
+      if (snapshot.isRepository) {
+        try {
+          mergeInProgress = (await getMergeState(workspaceHandle)).inProgress;
+        } catch {
+          mergeInProgress = false;
+        }
+      }
+
+      await vscode.commands.executeCommand(
+        "setContext",
+        "dataverseGit.mergeInProgress",
+        mergeInProgress,
+      );
+
       if (!snapshot.isRepository) {
         sourceControl.count = 0;
         changesGroup.resourceStates = [];
         stagedGroup.resourceStates = [];
+        conflictsGroup.resourceStates = [];
+        untrackedGroup.resourceStates = [];
 
         decorationStatuses.clear();
         fileDecorationRefresh();
@@ -1081,8 +1328,8 @@ export async function installDataverseGitExtension(
 
       sourceControl.inputBox.placeholder =
         snapshot.head == null
-          ? "Stage files and enter an initial commit message."
-          : "Enter a commit message to commit staged changes.";
+          ? "Message (press Ctrl+Enter to commit)"
+          : `Message (press Ctrl+Enter to commit on "${snapshot.branch ?? "HEAD"}")`;
 
       renderSnapshotEntries(snapshot);
 
@@ -1111,6 +1358,14 @@ export async function installDataverseGitExtension(
           tooltip: "Switch Git branch",
         },
       ];
+
+      if (mergeInProgress) {
+        statusBarCommands.push({
+          command: "dataverseGit.abortMerge",
+          title: "$(git-merge) Merging",
+          tooltip: "A merge is in progress — click to abort it",
+        });
+      }
 
       if (sync != null && sync.upstream != null) {
         const aheadUp = sync.ahead > 0 ? `${sync.ahead}↑ ` : "";
@@ -1160,7 +1415,7 @@ export async function installDataverseGitExtension(
           }
         }
 
-        statusBarCommands.unshift({
+        statusBarCommands.splice(1, 0, {
           command: "dataverseGit.sync",
           title: counts.length > 0 ? `$(sync) ${counts}` : "$(sync) 0↓ 0↑",
           tooltip:
@@ -1616,6 +1871,20 @@ export async function installDataverseGitExtension(
       return typed;
     }
 
+    /*
+     * A conflicted merge already has a natural commit message; prefill it
+     * instead of asking the user to pick a recent one.
+     */
+    const mergeState = await getMergeState(workspaceHandle);
+
+    if (mergeState.inProgress) {
+      const mergeMessage = mergeState.message ?? "Merge";
+
+      sourceControl.inputBox.value = mergeMessage;
+
+      return mergeMessage;
+    }
+
     const recent = await getRecentCommits(workspaceHandle, 20);
 
     if (recent.length === 0 || !recent.every((commit) => commit.message.length > 0)) {
@@ -1730,6 +1999,210 @@ export async function installDataverseGitExtension(
         );
       }
     },
+  );
+
+  async function selectStash(title: string) {
+    const stashes = await listStashes(workspaceHandle);
+
+    if (stashes.length === 0) {
+      await vscode.window.showInformationMessage("There are no stashes.");
+
+      return undefined;
+    }
+
+    const selected = await vscode.window.showQuickPick(
+      stashes.map((stash) => ({
+        label: `$(archive) ${stash.label}`,
+        description: `stash@{${stash.index}}`,
+        stash,
+      })),
+      {
+        title,
+        placeHolder: "Select a stash entry.",
+        ignoreFocusOut: true,
+      },
+    );
+
+    return selected?.stash;
+  }
+
+  const stashCommand = vscode.commands.registerCommand(
+    "dataverseGit.stash",
+    async () => {
+      const message = await vscode.window.showInputBox({
+        title: "Stash Changes",
+        prompt: "Optional message for this stash.",
+        ignoreFocusOut: true,
+      });
+
+      if (message == null) {
+        return;
+      }
+
+      const author = await getCommitAuthor();
+
+      if (author == null) {
+        return;
+      }
+
+      try {
+        await createStash(workspaceHandle, {
+          author,
+          message,
+        });
+
+        await refresh();
+
+        await vscode.window.showInformationMessage("Stashed tracked changes.");
+      } catch (error) {
+        console.error("[Dataverse IDE] Git stash failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to stash changes: ${error.message}`
+            : "Unable to stash changes.",
+        );
+      }
+    },
+  );
+
+  const stashApplyCommand = vscode.commands.registerCommand(
+    "dataverseGit.stashApply",
+    async () => {
+      try {
+        const stash = await selectStash("Apply Stash");
+
+        if (stash == null) {
+          return;
+        }
+
+        await applyStash(workspaceHandle, stash.index);
+
+        await refresh();
+
+        await vscode.window.showInformationMessage(`Applied stash@{${stash.index}}.`);
+      } catch (error) {
+        console.error("[Dataverse IDE] Git stash apply failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to apply stash: ${error.message}`
+            : "Unable to apply stash.",
+        );
+      }
+    },
+  );
+
+  const stashPopCommand = vscode.commands.registerCommand(
+    "dataverseGit.stashPop",
+    async () => {
+      try {
+        const stash = await selectStash("Pop Stash");
+
+        if (stash == null) {
+          return;
+        }
+
+        await applyStash(workspaceHandle, stash.index, {
+          pop: true,
+        });
+
+        await refresh();
+
+        await vscode.window.showInformationMessage(`Popped stash@{${stash.index}}.`);
+      } catch (error) {
+        console.error("[Dataverse IDE] Git stash pop failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to pop stash: ${error.message}`
+            : "Unable to pop stash.",
+        );
+      }
+    },
+  );
+
+  const stashDropCommand = vscode.commands.registerCommand(
+    "dataverseGit.stashDrop",
+    async () => {
+      try {
+        const stash = await selectStash("Drop Stash");
+
+        if (stash == null) {
+          return;
+        }
+
+        const confirmation = await vscode.window.showWarningMessage(
+          `Drop stash@{${stash.index}}? This cannot be undone.`,
+          {
+            modal: true,
+          },
+          "Drop Stash",
+        );
+
+        if (confirmation !== "Drop Stash") {
+          return;
+        }
+
+        await dropStash(workspaceHandle, stash.index);
+
+        await refresh();
+
+        await vscode.window.showInformationMessage(`Dropped stash@{${stash.index}}.`);
+      } catch (error) {
+        console.error("[Dataverse IDE] Git stash drop failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to drop stash: ${error.message}`
+            : "Unable to drop stash.",
+        );
+      }
+    },
+  );
+
+  async function resolveConflictFromArgument(
+    argument: unknown,
+    side: "current" | "incoming" | "resolved",
+  ): Promise<void> {
+    const filepath = getFilepathFromCommandArgument(argument);
+
+    if (filepath == null) {
+      await vscode.window.showWarningMessage(
+        "Select a conflicted file in the Source Control view.",
+      );
+
+      return;
+    }
+
+    try {
+      await resolveConflict(workspaceHandle, filepath, side);
+
+      await refresh();
+    } catch (error) {
+      console.error("[Dataverse IDE] Git conflict resolution failed.", error);
+
+      await vscode.window.showErrorMessage(
+        error instanceof Error
+          ? `Unable to resolve conflict: ${error.message}`
+          : "Unable to resolve conflict.",
+      );
+    }
+  }
+
+  const acceptCurrentCommand = vscode.commands.registerCommand(
+    "dataverseGit.acceptCurrent",
+    (argument: unknown) => resolveConflictFromArgument(argument, "current"),
+  );
+
+  const acceptIncomingCommand = vscode.commands.registerCommand(
+    "dataverseGit.acceptIncoming",
+    (argument: unknown) => resolveConflictFromArgument(argument, "incoming"),
+  );
+
+  const markResolvedCommand = vscode.commands.registerCommand(
+    "dataverseGit.markResolved",
+    (argument: unknown) => resolveConflictFromArgument(argument, "resolved"),
   );
 
   /*
@@ -2107,6 +2580,141 @@ export async function installDataverseGitExtension(
           error instanceof Error
             ? `Unable to create branch: ${error.message}`
             : "Unable to create branch.",
+        );
+      }
+    },
+  );
+
+  const mergeBranchCommand = vscode.commands.registerCommand(
+    "dataverseGit.mergeBranch",
+    async () => {
+      try {
+        const currentBranch = await getCurrentBranchName(workspaceHandle);
+
+        if (currentBranch == null) {
+          await vscode.window.showWarningMessage("Check out a branch before merging.");
+
+          return;
+        }
+
+        const branches = (await listLocalBranches(workspaceHandle)).filter(
+          (branch) => !branch.current,
+        );
+
+        if (branches.length === 0) {
+          await vscode.window.showInformationMessage(
+            "There is no other local branch to merge.",
+          );
+
+          return;
+        }
+
+        const selected = await vscode.window.showQuickPick(
+          branches.map((branch) => ({
+            label: `$(git-branch) ${branch.name}`,
+            branch,
+          })),
+          {
+            title: `Merge into "${currentBranch}"`,
+            placeHolder: "Select the local branch to merge into the current branch.",
+            ignoreFocusOut: true,
+          },
+        );
+
+        if (selected == null) {
+          return;
+        }
+
+        const author = await getCommitAuthor();
+
+        if (author == null) {
+          return;
+        }
+
+        const result = await mergeBranch(workspaceHandle, selected.branch.name, {
+          author,
+        });
+
+        await refresh();
+
+        if (result.kind === "conflict") {
+          const files = result.files ?? [];
+
+          await vscode.window.showWarningMessage(
+            `Merge conflicts in ${
+              files.join(", ") || "one or more files"
+            }. Resolve them, stage the files, and commit — or run "Git: Abort Merge".`,
+            {
+              modal: true,
+            },
+          );
+
+          return;
+        }
+
+        if (result.kind === "already-merged") {
+          await vscode.window.showInformationMessage(
+            `"${selected.branch.name}" is already merged into "${currentBranch}".`,
+          );
+
+          return;
+        }
+
+        if (result.kind === "fast-forward") {
+          await vscode.window.showInformationMessage(
+            `Fast-forwarded "${currentBranch}" to "${selected.branch.name}".`,
+          );
+
+          return;
+        }
+
+        await vscode.window.showInformationMessage(
+          `Merged "${selected.branch.name}" into "${currentBranch}" (${
+            (result.oid ?? "").slice(0, 8)
+          }).`,
+        );
+      } catch (error) {
+        console.error("[Dataverse IDE] Git merge failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to merge branch: ${error.message}`
+            : "Unable to merge branch.",
+        );
+      }
+    },
+  );
+
+  const abortMergeCommand = vscode.commands.registerCommand(
+    "dataverseGit.abortMerge",
+    async () => {
+      const confirmation = await vscode.window.showWarningMessage(
+        "Abort the current merge and restore the branch? Conflict markers and unstaged merge changes will be discarded.",
+        {
+          modal: true,
+        },
+        "Abort Merge",
+      );
+
+      if (confirmation !== "Abort Merge") {
+        return;
+      }
+
+      try {
+        await abortMerge(workspaceHandle);
+
+        sourceControl.inputBox.value = "";
+
+        await refresh();
+
+        await vscode.window.showInformationMessage("Merge aborted.");
+      } catch (error) {
+        console.error("[Dataverse IDE] Git merge abort failed.", error);
+
+        await vscode.window.showErrorMessage(
+          error instanceof Error
+            ? `Unable to abort merge: ${error.message}`
+            : "Unable to abort merge.",
         );
       }
     },
@@ -2679,6 +3287,9 @@ export async function installDataverseGitExtension(
       return;
     }
 
+    let pullConflicted = false;
+    let pullMerged = false;
+
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -2687,19 +3298,29 @@ export async function installDataverseGitExtension(
       },
       async () => {
         try {
-          await pullRemote(workspaceHandle, remoteName, {
+          const result = await pullRemote(workspaceHandle, remoteName, {
             credentialsProvider: credentialProvider,
-            fastForwardOnly: true,
+            allowMerge: true,
+            getAuthor: getCommitAuthor,
           });
+
+          pullConflicted = result.merge?.kind === "conflict";
+          pullMerged = result.strategy === "merge";
 
           await markFetchedNow();
         } catch (pullError) {
           /*
-           * Desktop VS Code syncs with a merge/rebase fallback; here a
-           * diverged branch can still be pushed explicitly, so only
-           * log the failed fast-forward.
+           * A first push has no remote branch to pull from yet. Log the
+           * failed pull and let push publish the branch; a genuinely
+           * diverged branch is handled by the merge result below.
            */
-          console.warn("[Dataverse IDE] Fast-forward pull during sync did not apply.", pullError);
+          console.warn("[Dataverse IDE] Pull during sync did not apply.", pullError);
+        }
+
+        if (pullConflicted) {
+          await refresh();
+
+          return;
         }
 
         await pushRemote(workspaceHandle, remoteName, {
@@ -2708,6 +3329,20 @@ export async function installDataverseGitExtension(
 
         await refresh();
       },
+    );
+
+    if (pullConflicted) {
+      await vscode.window.showWarningMessage(
+        "Sync stopped: resolve the merge conflicts, stage the files, and commit before syncing again.",
+      );
+
+      return;
+    }
+
+    await vscode.window.showInformationMessage(
+      pullMerged
+        ? `Synced with "${remoteName}" (pulled and merged).`
+        : `Synced with "${remoteName}".`,
     );
   });
 
@@ -2921,6 +3556,9 @@ export async function installDataverseGitExtension(
       return;
     }
 
+    let pullConflicted = false;
+    let pullMerged = false;
+
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -2928,10 +3566,14 @@ export async function installDataverseGitExtension(
         cancellable: false,
       },
       async () => {
-        await pullRemote(workspaceHandle, remoteName, {
+        const result = await pullRemote(workspaceHandle, remoteName, {
           credentialsProvider: credentialProvider,
-          fastForwardOnly: true,
+          allowMerge: true,
+          getAuthor: getCommitAuthor,
         });
+
+        pullConflicted = result.merge?.kind === "conflict";
+        pullMerged = result.strategy === "merge";
 
         await markFetchedNow();
 
@@ -2939,7 +3581,19 @@ export async function installDataverseGitExtension(
       },
     );
 
-    await vscode.window.showInformationMessage(`Pulled from "${remoteName}".`);
+    if (pullConflicted) {
+      await vscode.window.showWarningMessage(
+        "Pull produced merge conflicts. Resolve them, stage the files, and commit — or run \"Git: Abort Merge\".",
+      );
+
+      return;
+    }
+
+    await vscode.window.showInformationMessage(
+      pullMerged
+        ? `Pulled and merged from "${remoteName}".`
+        : `Pulled from "${remoteName}".`,
+    );
   });
 
   const pushCommand = vscode.commands.registerCommand("dataverseGit.push", async () => {
@@ -3159,8 +3813,19 @@ export async function installDataverseGitExtension(
       void refresh();
     }
 
+    if (event.affectsConfiguration("dataverseIde.git.untrackedChanges")) {
+      void refresh();
+    }
+
     if (event.affectsConfiguration("dataverseIde.git")) {
       restartAutoFetch();
+    }
+
+    if (
+      event.affectsConfiguration("dataverseIde.proxy") ||
+      event.affectsConfiguration("dataverseIde.ai-chat.proxyUrl")
+    ) {
+      configureProxy();
     }
   });
 
@@ -3190,6 +3855,7 @@ export async function installDataverseGitExtension(
       saveListener.dispose();
       autoFetchConfigListener.dispose();
 
+      configureGitHttpClient(undefined);
       fileDecorationProvider.dispose();
       historyContentProvider.dispose();
       showFileHistoryCommand.dispose();
@@ -3198,6 +3864,13 @@ export async function installDataverseGitExtension(
       discardSelectedLinesCommand.dispose();
       commitAmendCommand.dispose();
       addToGitignoreCommand.dispose();
+      stashCommand.dispose();
+      stashApplyCommand.dispose();
+      stashPopCommand.dispose();
+      stashDropCommand.dispose();
+      acceptCurrentCommand.dispose();
+      acceptIncomingCommand.dispose();
+      markResolvedCommand.dispose();
 
       initializeCommand.dispose();
       refreshCommand.dispose();
@@ -3213,6 +3886,8 @@ export async function installDataverseGitExtension(
       createBranchCommand.dispose();
       switchBranchCommand.dispose();
       deleteBranchCommand.dispose();
+      mergeBranchCommand.dispose();
+      abortMergeCommand.dispose();
       showHistoryCommand.dispose();
       resetToCommitCommand.dispose();
       cloneCommand.dispose();

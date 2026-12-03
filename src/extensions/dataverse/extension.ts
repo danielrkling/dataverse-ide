@@ -292,6 +292,7 @@ function toUris(value: unknown): vscodeType.Uri[] {
 export async function installDataverseUploadExtension(
   workspaceRootUri: vscodeType.Uri,
   extensionId: string,
+  outputChannel?: vscodeType.OutputChannel,
 ): Promise<DataverseUploadController> {
   const { getApi } = registerExtension(
     {
@@ -465,7 +466,12 @@ export async function installDataverseUploadExtension(
 
   const vscode = await getApi();
 
-  const output = vscode.window.createOutputChannel("Dataverse");
+  /*
+   * Reuse the registry-provided channel so the extension reports through the
+   * existing "Dataverse IDE: dataverse" output channel instead of adding a
+   * second "Dataverse" channel. The fallback keeps standalone callers working.
+   */
+  const output = outputChannel ?? vscode.window.createOutputChannel("Dataverse IDE: dataverse");
 
   let fileWatcher: vscodeType.FileSystemWatcher | undefined;
   let saveWatcher: vscodeType.Disposable | undefined;
@@ -721,6 +727,7 @@ export async function installDataverseUploadExtension(
       backgroundPublish?: boolean;
       clearOutput?: boolean;
       showProgress?: boolean;
+      showOutput?: boolean;
       silent?: boolean;
     } = {},
   ): Promise<UploadSummary> {
@@ -756,7 +763,13 @@ export async function installDataverseUploadExtension(
       output.clear();
     }
 
-    output.show(true);
+    /*
+     * Watch mode logs to the channel without revealing it, so background
+     * uploads do not steal focus from the editor on every file change.
+     */
+    if (options.showOutput !== false) {
+      output.show(true);
+    }
 
     const uploadBatch = async (
       progress?: vscodeType.Progress<{ message?: string; increment?: number }>,
@@ -993,6 +1006,7 @@ export async function installDataverseUploadExtension(
         backgroundPublish: true,
         clearOutput: false,
         showProgress: false,
+        showOutput: false,
         silent: true,
       });
 
@@ -1580,7 +1594,10 @@ export async function installDataverseUploadExtension(
 
       watchStatus.dispose();
 
-      output.dispose();
+      /* The registry owns the channel it provides; only dispose our fallback. */
+      if (outputChannel == null) {
+        output.dispose();
+      }
     },
   };
 }
@@ -1725,7 +1742,11 @@ export default {
       () => loadUserIdentity(),
     );
 
-    await installDataverseUploadExtension(context.workspaceRootUri, context.fullId);
+    await installDataverseUploadExtension(
+      context.workspaceRootUri,
+      context.fullId,
+      context.outputChannel,
+    );
 
     void loadUserIdentity({ silent: true });
 

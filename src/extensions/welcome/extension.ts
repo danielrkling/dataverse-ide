@@ -338,7 +338,7 @@ const SECTIONS: WelcomeSection[] = [
       {
         title: "Git",
         description:
-          "isomorphic-git brings clone, fetch, pull and push to the browser. Stage, commit, branch and review history, with PATs cached safely in secret storage.",
+          "isomorphic-git brings clone, fetch, pull and push to the browser. Stage, commit, branch, merge and review history, with PATs cached safely in secret storage.",
         icon: "git-branch",
         readme: "git",
         actions: [
@@ -384,7 +384,7 @@ const SECTIONS: WelcomeSection[] = [
       {
         title: "Flatten files",
         description:
-          "Right-click one or more files or folders in the explorer to combine their text into a numbered markdown bundle, or run a configured variant to collect paths from `dataverseIde.flatten.include` or a named `dataverseIde.flatten.configurations` entry — handy as LLM context or for a quick review.",
+          "Right-click one or more files or folders in the explorer to combine their text into a numbered markdown bundle, run a configured variant to collect paths from `dataverseIde.flatten.include` or a named `dataverseIde.flatten.configurations` entry, or copy that configured bundle straight to the clipboard — handy as LLM context or for a quick review.",
         icon: "files",
         readme: "flatten",
         actions: [
@@ -396,12 +396,16 @@ const SECTIONS: WelcomeSection[] = [
             label: "Flatten Configured",
             command: "dataverseIde.flatten.configured",
           },
+          {
+            label: "Copy Configured",
+            command: "dataverseIde.flatten.copyConfigured",
+          },
         ],
       },
       {
         title: "Patch from chat",
         description:
-          "Copy a chat reply and press `Ctrl+Alt+V` / `Cmd+Alt+V` to apply SEARCH/REPLACE blocks, unified diffs, Codex patches or full files. Failed blocks are copied back to the chat as a correction report, and the last apply is one undo away.",
+          "Apply full files, unified diffs, SEARCH/REPLACE blocks or Codex patches. Use Chat Bridge Smart Paste (`Ctrl+Alt+V`), or the patch-only shortcut `Ctrl+Alt+Shift+V`. Full files are checked for placeholders and suspicious shrink, a computed diff can be previewed, and files can be selected before writing. Failed blocks are copied back as a correction report; undo history is multi-step and persisted per workspace.",
         icon: "diff",
         readme: "patch",
         actions: [
@@ -410,12 +414,49 @@ const SECTIONS: WelcomeSection[] = [
             command: "dataverseIde.patch.applyClipboard",
           },
           {
-            label: "Copy Chat Instructions",
+            label: "Apply Selected",
+            command: "dataverseIde.patch.applySelected",
+          },
+          {
+            label: "Preview Clipboard",
+            command: "dataverseIde.patch.previewClipboard",
+          },
+          {
+            label: "Copy Patch Instructions",
             command: "dataverseIde.patch.copyPrompt",
+          },
+          {
+            label: "Undo Last Apply",
+            command: "dataverseIde.patch.undo",
           },
           {
             label: "Apply from Editor",
             command: "dataverseIde.patch.applyEditor",
+          },
+        ],
+      },
+      {
+        title: "Chat bridge",
+        description:
+          "One clipboard loop for patches and context. Smart Paste routes a reply to patch or READ automatically; a READ request pulls only the files, line ranges and globs the chat asks for, including node_modules and dist. Combined instructions teach the chat both formats.",
+        icon: "comment-discussion",
+        readme: "bridge",
+        actions: [
+          {
+            label: "Smart Paste",
+            command: "dataverseIde.bridge.smartPaste",
+          },
+          {
+            label: "Answer READ Request",
+            command: "dataverseIde.bridge.answerClipboard",
+          },
+          {
+            label: "Copy Combined Instructions",
+            command: "dataverseIde.bridge.copyInstructions",
+          },
+          {
+            label: "Choose Reply Format",
+            command: "dataverseIde.bridge.chooseFormat",
           },
         ],
       },

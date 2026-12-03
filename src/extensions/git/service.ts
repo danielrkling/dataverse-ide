@@ -5,6 +5,7 @@
  * push/pull; typings require it explicitly).
  */
 import webHttp from 'isomorphic-git/http/web'
+import type { HttpClient } from 'isomorphic-git'
 
 import {
   createFileSystemAccessGitFs,
@@ -13,8 +14,28 @@ import {
 const GIT_DIR = '/'
 const DEFAULT_GIT_METADATA_DIR_NAME = '.git'
 
+/*
+ * Network transport. Defaults to isomorphic-git's browser client and can be
+ * replaced with the shared pass-through proxy transport.
+ */
+let gitHttp: HttpClient = webHttp
+
+export function configureGitHttpClient(http: HttpClient | undefined): void {
+  gitHttp = http ?? webHttp
+}
+
 let gitMetadataDirName = DEFAULT_GIT_METADATA_DIR_NAME
 let GIT_METADATA_DIR = `/${gitMetadataDirName}`
+
+/*
+ * Merge state markers (the browser equivalent of .git/MERGE_HEAD and
+ * .git/MERGE_MSG). isomorphic-git writes conflict markers and index entries,
+ * but does not remember the other parent, so the extension persists it here
+ * until the merge is committed or aborted.
+ */
+const MERGE_HEAD_FILE = 'MERGE_HEAD'
+const MERGE_MSG_FILE = 'MERGE_MSG'
+const MERGE_CONFLICTS_FILE = 'MERGE_CONFLICTS'
 
 /*
  * Physical directory used for Git metadata. Defaults to `.git`. Users can
@@ -61,6 +82,7 @@ export type GitFileStatus =
   | 'deleted'
   | 'modified-and-staged'
   | 'deleted-and-staged'
+  | 'conflicted'
 
 export type GitTreeEntry = {
   path: string
@@ -113,6 +135,27 @@ export type GitBranch = {
     behind: number
   }
 
+  export type GitMergeState = {
+    inProgress: boolean
+    theirs?: string
+    message?: string
+    conflicts?: string[]
+  }
+
+  export type GitMergeResult = {
+    kind: 'already-merged' | 'fast-forward' | 'merge-commit' | 'conflict'
+    branch: string
+    oid?: string
+    files?: string[]
+  }
+
+  export type GitConflictSide = 'current' | 'incoming' | 'resolved'
+
+  export type GitStashEntry = {
+    index: number
+    label: string
+  }
+
   /*
    * Descriptor for a staged change applied by the inline "stage selected
    * lines" flow: the desired index content of a single file.
@@ -142,6 +185,11 @@ export type GitRemoteSyncResult = {
   url: string
   fetchedRef?: string
   pushedRef?: string
+}
+
+export type GitPullResult = GitRemoteSyncResult & {
+  strategy: 'fast-forward' | 'merge'
+  merge?: GitMergeResult
 }
 
 function toGitTreeEntry(
@@ -199,6 +247,111 @@ function getFs(workspaceHandle: FileSystemDirectoryHandle) {
   })
 }
 
+async function readMetadataFile(
+  workspaceHandle: FileSystemDirectoryHandle,
+  name: string,
+): Promise<string | undefined> {
+  const fs = getFs(workspaceHandle)
+
+  try {
+    const content = await fs.promises.readFile(
+      `${GIT_METADATA_DIR}/${name}`,
+      'utf8',
+    )
+
+    return typeof content === 'string'
+      ? content
+      : new TextDecoder().decode(content)
+  } catch {
+    return undefined
+  }
+}
+
+async function writeMetadataFile(
+  workspaceHandle: FileSystemDirectoryHandle,
+  name: string,
+  content: string,
+): Promise<void> {
+  const fs = getFs(workspaceHandle)
+
+  await fs.promises.writeFile(`${GIT_METADATA_DIR}/${name}`, content)
+}
+
+async function removeMetadataFile(
+  workspaceHandle: FileSystemDirectoryHandle,
+  name: string,
+): Promise<void> {
+  const fs = getFs(workspaceHandle)
+
+  try {
+    await fs.promises.unlink(`${GIT_METADATA_DIR}/${name}`)
+  } catch {
+    /* the marker may already be gone */
+  }
+}
+
+async function readMergeConflicts(
+  workspaceHandle: FileSystemDirectoryHandle,
+): Promise<string[]> {
+  const content = await readMetadataFile(
+    workspaceHandle,
+    MERGE_CONFLICTS_FILE,
+  )
+
+  if (content == null || content.trim().length === 0) {
+    return []
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(content)
+
+    return Array.isArray(parsed)
+      ? parsed.filter((value): value is string => typeof value === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+async function writeMergeConflicts(
+  workspaceHandle: FileSystemDirectoryHandle,
+  filepaths: string[],
+): Promise<void> {
+  await writeMetadataFile(
+    workspaceHandle,
+    MERGE_CONFLICTS_FILE,
+    JSON.stringify(filepaths),
+  )
+}
+
+async function removeMergeMarkers(
+  workspaceHandle: FileSystemDirectoryHandle,
+): Promise<void> {
+  await removeMetadataFile(workspaceHandle, MERGE_HEAD_FILE)
+  await removeMetadataFile(workspaceHandle, MERGE_MSG_FILE)
+  await removeMetadataFile(workspaceHandle, MERGE_CONFLICTS_FILE)
+}
+
+export async function getMergeState(
+  workspaceHandle: FileSystemDirectoryHandle,
+): Promise<GitMergeState> {
+  const theirs = (await readMetadataFile(workspaceHandle, MERGE_HEAD_FILE))?.trim()
+
+  if (theirs == null || theirs.length === 0) {
+    return { inProgress: false }
+  }
+
+  const message = (await readMetadataFile(workspaceHandle, MERGE_MSG_FILE))?.trim()
+  const conflicts = await readMergeConflicts(workspaceHandle)
+
+  return {
+    inProgress: true,
+    theirs,
+    message: message != null && message.length > 0 ? message : undefined,
+    conflicts,
+  }
+}
+
 function validateBranchName(branchName: string): string {
     const name = branchName.trim()
   
@@ -249,6 +402,21 @@ function validateBranchName(branchName: string): string {
     }
   }
   
+  async function ensureNoTrackedChanges(
+    workspaceHandle: FileSystemDirectoryHandle,
+  ): Promise<void> {
+    const snapshot = await getGitRepositorySnapshot(workspaceHandle)
+    const tracked = snapshot.entries.filter(
+      (entry) => entry.status !== 'untracked',
+    )
+
+    if (tracked.length > 0) {
+      throw new Error(
+        'Commit, stash, or discard tracked changes before applying a stash.',
+      )
+    }
+  }
+
   async function ensureInitialCommit(
     workspaceHandle: FileSystemDirectoryHandle,
   ): Promise<void> {
@@ -315,6 +483,9 @@ function validateBranchName(branchName: string): string {
       }).catch(() => undefined),
     ])
   
+    const conflicts = await readMergeConflicts(workspaceHandle)
+    const conflictSet = new Set(conflicts)
+
     const entries = matrix
       .map(([path, headStatus, workdirStatus, stageStatus]) =>
         toGitTreeEntry(
@@ -325,6 +496,33 @@ function validateBranchName(branchName: string): string {
         ),
       )
       .filter((entry) => entry.changed || entry.staged)
+
+    /*
+     * statusMatrix cannot distinguish an unmerged index entry from a normal
+     * staged+modified file, so merge conflicts are tracked explicitly in
+     * MERGE_CONFLICTS and override the computed status.
+     */
+    for (const entry of entries) {
+      if (conflictSet.has(entry.path)) {
+        entry.status = 'conflicted'
+        entry.changed = true
+        entry.staged = false
+      }
+    }
+
+    for (const filepath of conflicts) {
+      if (!entries.some((entry) => entry.path === filepath)) {
+        entries.push({
+          path: filepath,
+          status: 'conflicted',
+          head: 1,
+          workdir: 0,
+          stage: 0,
+          changed: true,
+          staged: false,
+        })
+      }
+    }
 
     /*
      * Desktop VS Code hides untracked files that match .gitignore (or other
@@ -419,9 +617,17 @@ function validateBranchName(branchName: string): string {
     }
 
     const entry = toGitTreeEntry(row[0], row[1], row[2], row[3])
+    const conflicts = await readMergeConflicts(workspaceHandle)
+    const conflicted = conflicts.includes(filepath)
 
-    if (!entry.changed && !entry.staged) {
+    if (!entry.changed && !entry.staged && !conflicted) {
       return undefined
+    }
+
+    if (conflicted) {
+      entry.status = 'conflicted'
+      entry.changed = true
+      entry.staged = false
     }
 
     if (entry.status === 'untracked') {
@@ -534,6 +740,16 @@ export async function unstageAll(
   )
 }
 
+function translateCommitError(error: unknown): never {
+  if (error instanceof git.Errors.UnmergedPathsError) {
+    throw new Error(
+      'Resolve the merge conflicts and stage the files before committing.',
+    )
+  }
+
+  throw error
+}
+
 export async function createCommit(
   workspaceHandle: FileSystemDirectoryHandle,
   input: {
@@ -557,22 +773,70 @@ export async function createCommit(
     throw new Error('The current workspace is not a Git repository.')
   }
 
+  const mergeState = await getMergeState(workspaceHandle)
+
   if (input.amend) {
     await ensureInitialCommit(workspaceHandle)
-  } else if (!snapshot.entries.some((entry) => entry.staged)) {
+  } else if (
+    !mergeState.inProgress &&
+    !snapshot.entries.some((entry) => entry.staged)
+  ) {
     throw new Error('Stage at least one change before committing.')
   }
 
   const fs = getFs(workspaceHandle)
 
-  return git.commit({
-    fs,
-    dir: GIT_DIR,
-    gitdir: GIT_METADATA_DIR,
-    message,
-    author: input.author,
-    amend: input.amend,
-  })
+  /*
+   * Finish a conflicted merge as a real merge commit: HEAD is still the first
+   * parent and MERGE_HEAD records the branch that was merged in.
+   */
+  if (!input.amend) {
+    const mergeHead = (await readMetadataFile(
+      workspaceHandle,
+      MERGE_HEAD_FILE,
+    ))?.trim()
+
+    if (mergeHead != null && mergeHead.length > 0) {
+      const head = await git.resolveRef({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        ref: 'HEAD',
+      })
+
+      let oid: string
+
+      try {
+        oid = await git.commit({
+          fs,
+          dir: GIT_DIR,
+          gitdir: GIT_METADATA_DIR,
+          message,
+          author: input.author,
+          parent: [head, mergeHead],
+        })
+      } catch (error) {
+        translateCommitError(error)
+      }
+
+      await removeMergeMarkers(workspaceHandle)
+
+      return oid
+    }
+  }
+
+  try {
+    return await git.commit({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      message,
+      author: input.author,
+      amend: input.amend,
+    })
+  } catch (error) {
+    translateCommitError(error)
+  }
 }
 
 
@@ -750,8 +1014,28 @@ export async function writeWorkdirFile(
   content: Uint8Array,
 ): Promise<void> {
   const fs = getFs(workspaceHandle)
+  const parent = filepath.includes('/')
+    ? filepath.slice(0, filepath.lastIndexOf('/'))
+    : ''
+
+  if (parent.length > 0) {
+    await fs.promises.mkdir(`/${parent}`)
+  }
 
   await fs.promises.writeFile(`/${filepath}`, content)
+}
+
+export async function deleteWorkdirFile(
+  workspaceHandle: FileSystemDirectoryHandle,
+  filepath: string,
+): Promise<void> {
+  const fs = getFs(workspaceHandle)
+
+  try {
+    await fs.promises.unlink(`/${filepath}`)
+  } catch {
+    /* the file may already be absent */
+  }
 }
 
 /**
@@ -861,8 +1145,21 @@ export async function initializeRepository(
       dir: GIT_DIR,
       gitdir: GIT_METADATA_DIR,
       ref,
-      checkout: options?.checkout ?? false,
+      checkout: false,
     })
+
+    /*
+     * git.branch({ checkout: true }) only repoints HEAD. Materialize the new
+     * branch explicitly so the index and working tree match it too.
+     */
+    if (options?.checkout ?? false) {
+      await git.checkout({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        ref,
+      })
+    }
   }
 
   /**
@@ -889,8 +1186,24 @@ export async function initializeRepository(
       gitdir: GIT_METADATA_DIR,
       ref,
       object: startPoint,
-      checkout: options?.checkout ?? false,
+      checkout: false,
     })
+
+    /*
+     * git.branch({ checkout: true }) only repoints HEAD, so a branch created
+     * from a different start point would keep the old working tree. Check the
+     * branch out to apply its tree.
+     */
+    if (options?.checkout ?? false) {
+      await ensureCleanWorkingTree(workspaceHandle)
+
+      await git.checkout({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        ref,
+      })
+    }
   }
 
   /**
@@ -967,6 +1280,321 @@ export async function initializeRepository(
     })
   }
   
+  /**
+   * Merge an arbitrary ref (local branch, remote-tracking branch, or commit)
+   * into the checked-out branch.
+   */
+  async function mergeRefIntoCurrent(
+    workspaceHandle: FileSystemDirectoryHandle,
+    theirs: string,
+    options: {
+      author?: {
+        name: string
+        email: string
+      }
+      label: string
+      message?: string
+      fastForwardOnly?: boolean
+    },
+  ): Promise<GitMergeResult> {
+    await ensureRepository(workspaceHandle)
+    await ensureInitialCommit(workspaceHandle)
+    await ensureCleanWorkingTree(workspaceHandle)
+
+    const mergeState = await getMergeState(workspaceHandle)
+
+    if (mergeState.inProgress) {
+      throw new Error(
+        'A merge is already in progress. Resolve and commit it, or abort the merge first.',
+      )
+    }
+
+    const fs = getFs(workspaceHandle)
+    const branch = await git.currentBranch({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      fullname: false,
+    })
+
+    if (branch == null) {
+      throw new Error('Check out a branch before merging.')
+    }
+
+    let theirsOid: string
+
+    try {
+      theirsOid = await git.resolveRef({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        ref: theirs,
+      })
+    } catch {
+      throw new Error(`"${options.label}" does not exist.`)
+    }
+
+    const message =
+      options.message != null && options.message.trim().length > 0
+        ? options.message.trim()
+        : `Merge branch '${options.label}' into ${branch}`
+
+    try {
+      const result = await git.merge({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        ours: branch,
+        theirs,
+        fastForward: true,
+        fastForwardOnly: options.fastForwardOnly ?? false,
+        abortOnConflict: false,
+        author: options.author,
+        message,
+      })
+
+      /*
+       * isomorphic-git moves the branch ref but leaves the index and working
+       * tree at the pre-merge commit. Check the branch out again to apply the
+       * merged tree, otherwise the next commit would silently revert it.
+       */
+      if (!result.alreadyMerged) {
+        await git.checkout({
+          fs,
+          dir: GIT_DIR,
+          gitdir: GIT_METADATA_DIR,
+          ref: branch,
+          force: true,
+        })
+      }
+
+      return {
+        kind: result.alreadyMerged
+          ? 'already-merged'
+          : result.fastForward
+            ? 'fast-forward'
+            : 'merge-commit',
+        branch,
+        oid: result.oid,
+      }
+    } catch (error) {
+      if (!(error instanceof git.Errors.MergeConflictError)) {
+        throw error
+      }
+
+      /*
+       * Keep the conflict markers isomorphic-git wrote to the working tree.
+       * Recording the other parent lets the next successful commit become a
+       * real merge commit (see createCommit).
+       */
+      await writeMetadataFile(
+        workspaceHandle,
+        MERGE_HEAD_FILE,
+        `${theirsOid}\n`,
+      )
+      await writeMetadataFile(workspaceHandle, MERGE_MSG_FILE, `${message}\n`)
+      await writeMergeConflicts(workspaceHandle, error.data.filepaths)
+
+      return {
+        kind: 'conflict',
+        branch,
+        files: error.data.filepaths,
+      }
+    }
+  }
+
+  /**
+   * Merge a local branch into the current branch. Fast-forwards when possible,
+   * otherwise creates a merge commit. Conflicts are left in the working tree
+   * with MERGE_HEAD set so createCommit() can finish the merge with the right
+   * parents.
+   */
+  export async function mergeBranch(
+    workspaceHandle: FileSystemDirectoryHandle,
+    branchName: string,
+    input: {
+      author: {
+        name: string
+        email: string
+      }
+      message?: string
+    },
+  ): Promise<GitMergeResult> {
+    await ensureRepository(workspaceHandle)
+    await ensureInitialCommit(workspaceHandle)
+
+    const fs = getFs(workspaceHandle)
+    const ref = validateBranchName(branchName)
+
+    const [branch, branches] = await Promise.all([
+      git.currentBranch({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        fullname: false,
+      }),
+
+      git.listBranches({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+      }),
+    ])
+
+    if (branch == null) {
+      throw new Error('Check out a branch before merging.')
+    }
+
+    if (branch === ref) {
+      throw new Error(`"${ref}" is already the current branch.`)
+    }
+
+    if (!branches.includes(ref)) {
+      throw new Error(`Branch "${ref}" does not exist.`)
+    }
+
+    return mergeRefIntoCurrent(workspaceHandle, `refs/heads/${ref}`, {
+      author: input.author,
+      label: ref,
+      message: input.message,
+    })
+  }
+
+  /**
+   * Abort an in-progress merge: restore the current branch's tree and remove
+   * the merge markers.
+   */
+  export async function abortMerge(
+    workspaceHandle: FileSystemDirectoryHandle,
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+
+    const mergeState = await getMergeState(workspaceHandle)
+
+    if (!mergeState.inProgress) {
+      throw new Error('There is no merge in progress.')
+    }
+
+    const fs = getFs(workspaceHandle)
+    const branch = await git.currentBranch({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      fullname: false,
+    })
+
+    if (branch == null) {
+      throw new Error('Check out a branch before aborting the merge.')
+    }
+
+    await git.checkout({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      ref: branch,
+      force: true,
+    })
+
+    await removeMergeMarkers(workspaceHandle)
+  }
+
+  async function stageWorkdirPath(
+    workspaceHandle: FileSystemDirectoryHandle,
+    filepath: string,
+  ): Promise<void> {
+    const fs = getFs(workspaceHandle)
+    const content = await readWorkdirFile(workspaceHandle, filepath)
+
+    if (content == null) {
+      try {
+        await git.remove({
+          fs,
+          dir: GIT_DIR,
+          gitdir: GIT_METADATA_DIR,
+          filepath,
+        })
+      } catch {
+        /* the path may already be absent from the index */
+      }
+
+      return
+    }
+
+    await git.add({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      filepath,
+    })
+  }
+
+  async function removeConflictPath(
+    workspaceHandle: FileSystemDirectoryHandle,
+    filepath: string,
+  ): Promise<void> {
+    const conflicts = await readMergeConflicts(workspaceHandle)
+    const remaining = conflicts.filter((candidate) => candidate !== filepath)
+
+    if (remaining.length === conflicts.length) {
+      return
+    }
+
+    if (remaining.length === 0) {
+      await removeMetadataFile(workspaceHandle, MERGE_CONFLICTS_FILE)
+
+      return
+    }
+
+    await writeMergeConflicts(workspaceHandle, remaining)
+  }
+
+  /**
+   * Resolve one conflicted file by taking the current side, the incoming
+   * side, or the contents already in the working tree ("mark resolved").
+   */
+  export async function resolveConflict(
+    workspaceHandle: FileSystemDirectoryHandle,
+    filepath: string,
+    side: GitConflictSide,
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+
+    if (filepath.length === 0 || isGitMetadataPath(filepath)) {
+      throw new Error('That path cannot be resolved.')
+    }
+
+    const mergeState = await getMergeState(workspaceHandle)
+
+    if (!mergeState.inProgress) {
+      throw new Error('There is no merge in progress.')
+    }
+
+    if (side === 'resolved') {
+      await stageWorkdirPath(workspaceHandle, filepath)
+      await removeConflictPath(workspaceHandle, filepath)
+
+      return
+    }
+
+    const oid =
+      side === 'current' ? await getHeadCommit(workspaceHandle) : mergeState.theirs
+
+    if (oid == null) {
+      throw new Error('The merge parent could not be read.')
+    }
+
+    const blob = await readBlobAt(workspaceHandle, oid, filepath)
+
+    if (blob == null) {
+      await deleteWorkdirFile(workspaceHandle, filepath)
+    } else {
+      await writeWorkdirFile(workspaceHandle, filepath, blob)
+    }
+
+    await stageWorkdirPath(workspaceHandle, filepath)
+    await removeConflictPath(workspaceHandle, filepath)
+  }
+
   export async function getRecentCommits(
     workspaceHandle: FileSystemDirectoryHandle,
     depth = 20,
@@ -1393,7 +2021,7 @@ export async function initializeRepository(
 
     await git.clone({
       fs,
-      http: webHttp,
+      http: gitHttp,
       dir: GIT_DIR,
       gitdir: GIT_METADATA_DIR,
       url,
@@ -1431,7 +2059,7 @@ export async function initializeRepository(
         : undefined
 
     await git.fetch({
-      http: webHttp,
+      http: gitHttp,
       fs,
       dir: GIT_DIR,
       gitdir: GIT_METADATA_DIR,
@@ -1453,8 +2081,16 @@ export async function initializeRepository(
     options?: {
       credentialsProvider?: GitCredentialsProvider
       fastForwardOnly?: boolean
+      allowMerge?: boolean
+      getAuthor?: () => Promise<
+        | {
+            name: string
+            email: string
+          }
+        | undefined
+      >
     },
-  ): Promise<GitRemoteSyncResult> {
+  ): Promise<GitPullResult> {
     await ensureRepository(workspaceHandle)
     await ensureInitialCommit(workspaceHandle)
 
@@ -1472,20 +2108,212 @@ export async function initializeRepository(
       throw new Error('The repository has no current branch to pull into.')
     }
 
-    await git.fastForward({
-      http: webHttp,
+    const remoteRef = `refs/remotes/${remoteName}/${branch}`
+    const message = `Merge remote-tracking branch '${remoteName}/${branch}' into ${branch}`
+
+    try {
+      /*
+       * Try a fast-forward first: it needs no commit author and covers the
+       * common "remote is ahead" case.
+       */
+      const merge = await mergeRefIntoCurrent(workspaceHandle, remoteRef, {
+        fastForwardOnly: true,
+        label: `${remoteName}/${branch}`,
+        message,
+      })
+
+      return {
+        ...fetched,
+        fetchedRef: `refs/heads/${branch}`,
+        strategy:
+          merge.kind === 'already-merged' || merge.kind === 'fast-forward'
+            ? 'fast-forward'
+            : 'merge',
+        merge,
+      }
+    } catch (error) {
+      if (
+        options?.fastForwardOnly ||
+        !options?.allowMerge ||
+        !(error instanceof git.Errors.FastForwardError)
+      ) {
+        throw error
+      }
+
+      const author = await options.getAuthor?.()
+
+      if (author == null) {
+        throw new Error('Merging a diverged branch requires a commit author.')
+      }
+
+      const merge = await mergeRefIntoCurrent(workspaceHandle, remoteRef, {
+        author,
+        fastForwardOnly: false,
+        label: `${remoteName}/${branch}`,
+        message,
+      })
+
+      return {
+        ...fetched,
+        fetchedRef: `refs/heads/${branch}`,
+        strategy: 'merge',
+        merge,
+      }
+    }
+  }
+
+  async function ensureStashIdentity(
+    workspaceHandle: FileSystemDirectoryHandle,
+    author: {
+      name: string
+      email: string
+    },
+  ): Promise<void> {
+    const fs = getFs(workspaceHandle)
+
+    /*
+     * isomorphic-git's stash implementation reads the commit identity from
+     * the repository config, unlike commit() which accepts an author object.
+     */
+    await git.setConfig({
       fs,
       dir: GIT_DIR,
       gitdir: GIT_METADATA_DIR,
-      remote: remoteName,
-      ref: branch,
-      
+      path: 'user.name',
+      value: author.name,
     })
+    await git.setConfig({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      path: 'user.email',
+      value: author.email,
+    })
+  }
 
-    return {
-      ...fetched,
-      fetchedRef: `refs/heads/${branch}`,
+  export async function createStash(
+    workspaceHandle: FileSystemDirectoryHandle,
+    input: {
+      author: {
+        name: string
+        email: string
+      }
+      message?: string
+    },
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+    await ensureInitialCommit(workspaceHandle)
+
+    const mergeState = await getMergeState(workspaceHandle)
+
+    if (mergeState.inProgress) {
+      throw new Error(
+        'Commit or abort the merge before stashing changes.',
+      )
     }
+
+    const snapshot = await getGitRepositorySnapshot(workspaceHandle)
+    const tracked = snapshot.entries.filter(
+      (entry) => entry.status !== 'untracked' && entry.status !== 'conflicted',
+    )
+
+    if (tracked.length === 0) {
+      throw new Error('There are no tracked changes to stash.')
+    }
+
+    await ensureStashIdentity(workspaceHandle, input.author)
+
+    const fs = getFs(workspaceHandle)
+
+    await git.stash({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      op: 'push',
+      message: input.message?.trim() ?? '',
+    })
+  }
+
+  export async function listStashes(
+    workspaceHandle: FileSystemDirectoryHandle,
+  ): Promise<GitStashEntry[]> {
+    await ensureRepository(workspaceHandle)
+
+    const fs = getFs(workspaceHandle)
+
+    try {
+      const entries = await git.stash({
+        fs,
+        dir: GIT_DIR,
+        gitdir: GIT_METADATA_DIR,
+        op: 'list',
+      })
+
+      if (!Array.isArray(entries)) {
+        return []
+      }
+
+      return entries.map((label, index) => ({
+        index,
+        label: String(label),
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  export async function applyStash(
+    workspaceHandle: FileSystemDirectoryHandle,
+    refIdx = 0,
+    options?: {
+      pop?: boolean
+    },
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+    await ensureInitialCommit(workspaceHandle)
+    await ensureNoTrackedChanges(workspaceHandle)
+
+    const fs = getFs(workspaceHandle)
+
+    await git.stash({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      op: options?.pop ? 'pop' : 'apply',
+      refIdx,
+    })
+  }
+
+  export async function dropStash(
+    workspaceHandle: FileSystemDirectoryHandle,
+    refIdx = 0,
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+
+    const fs = getFs(workspaceHandle)
+
+    await git.stash({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      op: 'drop',
+      refIdx,
+    })
+  }
+
+  export async function clearStashes(
+    workspaceHandle: FileSystemDirectoryHandle,
+  ): Promise<void> {
+    await ensureRepository(workspaceHandle)
+
+    const fs = getFs(workspaceHandle)
+
+    await git.stash({
+      fs,
+      dir: GIT_DIR,
+      gitdir: GIT_METADATA_DIR,
+      op: 'clear',
+    })
   }
 
   export async function pushRemote(
@@ -1523,7 +2351,7 @@ export async function initializeRepository(
         : undefined
 
     await git.push({
-      http: webHttp,
+      http: gitHttp,
       fs,
       dir: GIT_DIR,
       gitdir: GIT_METADATA_DIR,

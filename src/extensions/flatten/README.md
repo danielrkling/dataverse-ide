@@ -110,6 +110,20 @@ flatten --list
 Paths resolve against the shell's current directory. The command prints the bundle file name,
 including any output folders.
 
+### Copy to clipboard
+
+`Flatten: Copy Configured Files to Clipboard` runs the same configuration and file collection
+as the configured-files command, but writes the bundle text to the clipboard instead of
+creating or replacing a file. It uses the same configuration picker and honours
+`defaultConfiguration`.
+
+```sh
+flatten --copy
+flatten --copy --config context
+```
+
+`--copy` does not accept paths; use `flatten <path...>` when you want a written bundle.
+
 - Paths are relative to the workspace root. Absolute paths are not used.
 - Folders are expanded recursively with the same exclusions and 500-file cap as selected
   folders.

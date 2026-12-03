@@ -155,13 +155,16 @@ flatten                       # use the default configured files
 flatten src/app.ts src/extensions
 flatten --configured
 flatten --config context
+flatten --copy
+flatten --copy --config context
 flatten --list
 ```
 
 Paths resolve against the shell's current directory. The bundle is written below
 `dataverseIde.flatten.outputDirectory` (workspace root by default) and the command prints
 the output path. `--config` runs a named entry from
-`dataverseIde.flatten.configurations`; `--list` prints the available names.
+`dataverseIde.flatten.configurations`; `--copy` puts the configured text on the clipboard
+instead of writing a file, and `--list` prints the available names.
 
 ## Adding commands
 

@@ -1,8 +1,12 @@
 import type * as vscodeType from "vscode";
 
+import { createTwoFilesPatch, diffLines } from "diff";
+
 import { contributeExtensionManifest } from "../api.js";
 
 import { applyEditsToText, type ApplyOptions } from "./apply.js";
+
+import { analyzeFullFileReplacement, countFileLines } from "./guard.js";
 
 import {
   parsePatchDocument,
@@ -11,9 +15,16 @@ import {
   type PatchWarning,
 } from "./parse.js";
 
-import { PATCH_PROMPT } from "./prompt.js";
+import {
+  buildPatchPrompt,
+  DEFAULT_REPLY_FORMAT,
+  normalizeReplyFormat,
+  PATCH_REPLY_FORMATS,
+  type PatchReplyFormat,
+} from "./prompt.js";
 
 import { ensureWorkspaceDirectory } from "../../workspace/workspaceFs.js";
+import { openDB } from "../../util/db.js";
 
 import type { ExtensionContext, IdeExtension } from "../api.js";
 
@@ -33,14 +44,34 @@ const SETTING_FUZZY = "fuzzyMatch";
 const SETTING_ALLOW_AMBIGUOUS = "allowAmbiguous";
 const SETTING_STRIP_LINE_NUMBERS = "stripLineNumbers";
 const SETTING_SAVE_AFTER_APPLY = "saveAfterApply";
+const SETTING_REPLY_FORMAT = "replyFormat";
+const SETTING_GUARD_FULL_FILES = "guardFullFiles";
+const SETTING_GUARD_SHRINK_PERCENT = "guardShrinkPercent";
 
 const COMMAND_APPLY_CLIPBOARD = "dataverseIde.patch.applyClipboard";
+const COMMAND_APPLY_SELECTED = "dataverseIde.patch.applySelected";
 const COMMAND_APPLY_EDITOR = "dataverseIde.patch.applyEditor";
 const COMMAND_PREVIEW_CLIPBOARD = "dataverseIde.patch.previewClipboard";
 const COMMAND_COPY_PROMPT = "dataverseIde.patch.copyPrompt";
+const COMMAND_CHOOSE_FORMAT = "dataverseIde.patch.chooseFormat";
 const COMMAND_COPY_REPORT = "dataverseIde.patch.copyReport";
 const COMMAND_UNDO = "dataverseIde.patch.undo";
+const COMMAND_REDO = "dataverseIde.patch.redo";
+const COMMAND_HISTORY = "dataverseIde.patch.history";
 const COMMAND_NEW_BUFFER = "dataverseIde.patch.newBuffer";
+
+const MAX_HISTORY_BATCHES = 20;
+const MAX_HISTORY_SERIALIZED = 4_000_000;
+const MAX_PREVIEW_DIFF_LINES = 600;
+
+const PATCH_HISTORY_DB = "dataverse-ide-patch";
+const PATCH_HISTORY_STORE = "history";
+
+/*
+ * The configuration update is asynchronous and can be rejected in a read-only
+ * workspace. Keep the chosen preset for the running session regardless.
+ */
+let replyFormatOverride: PatchReplyFormat | undefined;
 
 type PatchConfiguration = {
   confirmApply: boolean;
@@ -48,6 +79,9 @@ type PatchConfiguration = {
   allowAmbiguous: boolean;
   stripLineNumbers: boolean;
   saveAfterApply: boolean;
+  replyFormat: PatchReplyFormat;
+  guardFullFiles: boolean;
+  guardShrinkPercent: number;
 };
 
 type AppliedFile = {
@@ -83,6 +117,11 @@ function readConfiguration(vscode: typeof vscodeType, rootUri: vscodeType.Uri): 
     allowAmbiguous: config.get<boolean>(SETTING_ALLOW_AMBIGUOUS, false),
     stripLineNumbers: config.get<boolean>(SETTING_STRIP_LINE_NUMBERS, true),
     saveAfterApply: config.get<boolean>(SETTING_SAVE_AFTER_APPLY, true),
+    replyFormat:
+      replyFormatOverride ??
+      normalizeReplyFormat(config.get<unknown>(SETTING_REPLY_FORMAT, DEFAULT_REPLY_FORMAT)),
+    guardFullFiles: config.get<boolean>(SETTING_GUARD_FULL_FILES, true),
+    guardShrinkPercent: config.get<number>(SETTING_GUARD_SHRINK_PERCENT, 20),
   };
 }
 
@@ -275,12 +314,23 @@ function rawForFailure(edits: PatchEdit[]): string {
     .join("\n\n");
 }
 
-async function applyParsedEdits(
+type ApplyPlan = {
+  pending: AppliedFile[];
+  failures: PatchFailure[];
+  warnings: PatchWarning[];
+};
+
+/**
+ * Resolve paths, read the current files, and apply every edit in memory. No
+ * workspace files are changed here; the plan is used by the guard, preview,
+ * file picker, and commit step.
+ */
+async function buildApplyPlan(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
   parsed: ParsedPatchDocument,
   configuration: PatchConfiguration,
-): Promise<ApplyOutcome> {
+): Promise<ApplyPlan> {
   const groups = new Map<string, PatchEdit[]>();
 
   for (const edit of parsed.edits) {
@@ -293,20 +343,17 @@ async function applyParsedEdits(
     }
   }
 
-  const outcome: ApplyOutcome = {
-    applied: [],
+  const plan: ApplyPlan = {
+    pending: [],
     failures: [],
-    replacements: 0,
-    parseWarnings: parsed.warnings,
+    warnings: [...parsed.warnings],
   };
-
-  const pending: AppliedFile[] = [];
 
   for (const [rawPath, edits] of groups) {
     const deletes = edits.filter((edit) => edit.kind === "deleteFile").length;
 
     if (deletes > 0 && edits.length > 1) {
-      outcome.failures.push({
+      plan.failures.push({
         path: rawPath,
         reason:
           "A delete block was combined with text edits for the same file. Use either a delete or edits, not both.",
@@ -323,7 +370,7 @@ async function applyParsedEdits(
     );
 
     if ("error" in resolved) {
-      outcome.failures.push({
+      plan.failures.push({
         path: rawPath,
         reason: resolved.error,
         raw: rawForFailure(edits),
@@ -334,7 +381,7 @@ async function applyParsedEdits(
     const before = resolved.exists ? await readWorkspaceText(vscode, resolved.uri) : undefined;
 
     if (resolved.exists && before === undefined) {
-      outcome.failures.push({
+      plan.failures.push({
         path: resolved.path,
         reason: "The file exists but could not be read as text; refusing to overwrite it.",
         raw: rawForFailure(edits),
@@ -346,7 +393,7 @@ async function applyParsedEdits(
 
     if (isDelete) {
       if (before == null) {
-        outcome.failures.push({
+        plan.failures.push({
           path: resolved.path,
           reason: "Cannot delete a file that does not exist.",
           raw: rawForFailure(edits),
@@ -354,7 +401,7 @@ async function applyParsedEdits(
         continue;
       }
 
-      pending.push({
+      plan.pending.push({
         uri: resolved.uri,
         path: resolved.path,
         before,
@@ -371,7 +418,7 @@ async function applyParsedEdits(
     const result = applyEditsToText(before ?? "", edits, applyOptions(configuration));
 
     if (!result.ok) {
-      outcome.failures.push({
+      plan.failures.push({
         path: resolved.path,
         reason: result.error,
         raw: rawForFailure(edits),
@@ -380,13 +427,14 @@ async function applyParsedEdits(
     }
 
     if (before != null && result.text === before) {
-      outcome.parseWarnings.push({
+      plan.warnings.push({
         message: `${resolved.path} was already up to date; nothing was written.`,
+        kind: "info",
       });
       continue;
     }
 
-    pending.push({
+    plan.pending.push({
       uri: resolved.uri,
       path: resolved.path,
       before,
@@ -396,6 +444,49 @@ async function applyParsedEdits(
       summary: summarizeEdits(edits, result.replacements),
       warnings: result.warnings,
     });
+  }
+
+  return plan;
+}
+
+/**
+ * Write a previously built plan. Files are re-checked first so a preview or
+ * file picker cannot commit edits against content that has since changed.
+ */
+async function commitApplyPlan(
+  vscode: typeof vscodeType,
+  plan: ApplyPlan,
+  configuration: PatchConfiguration,
+): Promise<ApplyOutcome> {
+  const outcome: ApplyOutcome = {
+    applied: [],
+    failures: [...plan.failures],
+    replacements: 0,
+    parseWarnings: [...plan.warnings],
+  };
+
+  const pending: AppliedFile[] = [];
+
+  for (const file of plan.pending) {
+    const current = await readWorkspaceText(vscode, file.uri);
+
+    if (file.before === undefined) {
+      if (current !== undefined) {
+        outcome.failures.push({
+          path: file.path,
+          reason: "The file was created after the preview; re-run the patch to include it.",
+        });
+        continue;
+      }
+    } else if (current !== file.before) {
+      outcome.failures.push({
+        path: file.path,
+        reason: "The file changed after the preview; re-run the patch against the current content.",
+      });
+      continue;
+    }
+
+    pending.push(file);
   }
 
   if (pending.length === 0) {
@@ -505,6 +596,259 @@ function descriptionFor(file: AppliedFile): string {
   return file.fuzzy ? `${file.summary}, fuzzy match` : file.summary;
 }
 
+function planForFiles(plan: ApplyPlan, files: AppliedFile[]): ApplyPlan {
+  return { ...plan, pending: files };
+}
+
+function lineStats(
+  before: string | undefined,
+  after: string | undefined,
+): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+
+  for (const change of diffLines(before ?? "", after ?? "")) {
+    if (change.added) {
+      added += change.count;
+    } else if (change.removed) {
+      removed += change.count;
+    }
+  }
+
+  return { added, removed };
+}
+
+type GuardFinding = {
+  file: AppliedFile;
+  oldLines: number;
+  newLines: number;
+  retainedPercent?: number;
+  reasons: string[];
+};
+
+function guardFindings(files: AppliedFile[], configuration: PatchConfiguration): GuardFinding[] {
+  if (!configuration.guardFullFiles) {
+    return [];
+  }
+
+  const findings: GuardFinding[] = [];
+
+  for (const file of files) {
+    if (file.summary !== "full file") {
+      continue;
+    }
+
+    const analysis = analyzeFullFileReplacement(
+      file.before,
+      file.after ?? "",
+      configuration.guardShrinkPercent,
+    );
+
+    if (analysis.reasons.length > 0) {
+      findings.push({ file, ...analysis });
+    }
+  }
+
+  return findings;
+}
+
+function formatGuardFindings(findings: GuardFinding[]): string {
+  return findings
+    .map((finding) => {
+      const size =
+        finding.oldLines === 0
+          ? `${finding.newLines} new lines`
+          : `${finding.oldLines} → ${finding.newLines} lines`;
+
+      return `- \`${finding.file.path}\` (${size}): ${finding.reasons.join("; ")}`;
+    })
+    .join("\n");
+}
+
+async function confirmGuardedFiles(
+  vscode: typeof vscodeType,
+  findings: GuardFinding[],
+): Promise<"apply" | "preview" | "cancel"> {
+  if (findings.length === 0) {
+    return "apply";
+  }
+
+  const choice = await vscode.window.showWarningMessage(
+    "Chat Patch: full-file safety check\n\n" +
+      formatGuardFindings(findings) +
+      "\n\nThese are complete-file replacements. Apply them anyway?",
+    { modal: true },
+    "Apply Anyway",
+    "Preview Changes",
+  );
+
+  if (choice === "Apply Anyway") {
+    return "apply";
+  }
+
+  if (choice === "Preview Changes") {
+    return "preview";
+  }
+
+  return "cancel";
+}
+
+function previewMode(file: AppliedFile): "new file" | "deleted" | "modified" {
+  if (file.before === undefined) {
+    return "new file";
+  }
+
+  if (file.after === undefined) {
+    return "deleted";
+  }
+
+  return "modified";
+}
+
+function buildPreviewDocument(plan: ApplyPlan, findings: GuardFinding[]): string {
+  const lines: string[] = [
+    "# Chat patch preview",
+    "",
+    "Preview only — no workspace files were written.",
+    "",
+  ];
+
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const file of plan.pending) {
+    const stats = lineStats(file.before, file.after);
+    totalAdded += stats.added;
+    totalRemoved += stats.removed;
+  }
+
+  lines.push(
+    `${plan.pending.length} file(s) · +${totalAdded} −${totalRemoved} line(s)` +
+      (plan.failures.length > 0 ? ` · ${plan.failures.length} failed` : ""),
+    "",
+  );
+
+  if (findings.length > 0) {
+    lines.push("## Safety warnings", "", formatGuardFindings(findings), "");
+  }
+
+  for (const file of plan.pending) {
+    const stats = lineStats(file.before, file.after);
+    const oldLines = file.before === undefined ? 0 : countFileLines(file.before);
+    const newLines = file.after === undefined ? 0 : countFileLines(file.after);
+    const size = oldLines === 0 ? `${newLines} lines` : `${oldLines} → ${newLines} lines`;
+
+    lines.push(
+      `## \`${file.path}\` — ${previewMode(file)} · ${size} · +${stats.added} −${stats.removed}`,
+      "",
+    );
+
+    let diff = createTwoFilesPatch(
+      `a/${file.path}`,
+      `b/${file.path}`,
+      file.before ?? "",
+      file.after ?? "",
+      "",
+      "",
+      { context: 3 },
+    ).trimEnd();
+    const diffLinesArray = diff.split("\n");
+
+    if (diffLinesArray.length > MAX_PREVIEW_DIFF_LINES) {
+      const remaining = diffLinesArray.length - MAX_PREVIEW_DIFF_LINES;
+      diff =
+        diffLinesArray.slice(0, MAX_PREVIEW_DIFF_LINES).join("\n") +
+        `\n... (${remaining} diff line(s) omitted; apply the patch or open the file for the rest)`;
+    }
+
+    lines.push(fencedBlock("diff", diff), "");
+  }
+
+  if (plan.failures.length > 0) {
+    lines.push("## Failed", "");
+
+    for (const failure of plan.failures) {
+      lines.push(`### \`${failure.path ?? "(unknown file)"}\``, "", failure.reason);
+
+      if (failure.raw != null && failure.raw.trim() !== "") {
+        lines.push("", fencedBlock("text", failure.raw));
+      }
+
+      lines.push("");
+    }
+  }
+
+  if (plan.warnings.length > 0) {
+    lines.push("## Warnings", "");
+
+    for (const warning of plan.warnings) {
+      lines.push(`- ${warning.message}`);
+    }
+
+    lines.push("");
+  }
+
+  lines.push(
+    "## Next",
+    "",
+    "- Apply everything: `Chat Patch: Apply from Clipboard`.",
+    "- Apply a subset: `Chat Patch: Apply Selected Files from Clipboard`.",
+  );
+
+  return `${lines.join("\n")}\n`;
+}
+
+async function showPreview(
+  vscode: typeof vscodeType,
+  plan: ApplyPlan,
+  findings: GuardFinding[],
+): Promise<void> {
+  const document = await vscode.workspace.openTextDocument({
+    content: buildPreviewDocument(plan, findings),
+    language: "markdown",
+  });
+
+  await vscode.window.showTextDocument(document, { preview: true });
+}
+
+type PlannedPick = vscodeType.QuickPickItem & {
+  file: AppliedFile;
+};
+
+async function selectPlannedFiles(
+  vscode: typeof vscodeType,
+  plan: ApplyPlan,
+  configuration: PatchConfiguration,
+): Promise<AppliedFile[] | undefined> {
+  const findings = new Map(
+    guardFindings(plan.pending, configuration).map((finding) => [
+      finding.file.path,
+      finding.reasons.join("; "),
+    ]),
+  );
+
+  const items: PlannedPick[] = plan.pending.map((file) => {
+    const stats = lineStats(file.before, file.after);
+    const guard = findings.get(file.path);
+
+    return {
+      label: file.path,
+      description: `${previewMode(file)} · +${stats.added} −${stats.removed}`,
+      detail: guard != null ? `⚠ ${guard}` : descriptionFor(file),
+      file,
+      picked: true,
+    };
+  });
+
+  const picked = await vscode.window.showQuickPick(items, {
+    canPickMany: true,
+    title: "Chat Patch: choose files to apply",
+    placeHolder: "Uncheck any file you do not want to write.",
+  });
+
+  return picked?.map((item) => item.file);
+}
+
 function fencedBlock(language: string, content: string): string {
   const longestRun =
     content.match(/`+/g)?.reduce((longest, run) => Math.max(longest, run.length), 0) ?? 0;
@@ -536,19 +880,39 @@ function formatReport(outcome: ApplyOutcome): string {
     }
   }
 
-  const warnings = [
-    ...outcome.parseWarnings.map((warning) => warning.message),
-    ...outcome.applied.flatMap((file) =>
-      file.warnings.map((warning) => `${file.path}: ${warning}`),
-    ),
-  ];
-
-  if (warnings.length > 0) {
+  if (outcome.parseWarnings.length > 0) {
     lines.push("", "## Warnings");
 
-    for (const warning of warnings) {
+    for (const warning of outcome.parseWarnings) {
+      lines.push(`- ${warning.message}`);
+
+      if (warning.raw != null && warning.raw.trim() !== "") {
+        lines.push("", fencedBlock("text", warning.raw));
+      }
+    }
+  }
+
+  const appliedWarnings = outcome.applied.flatMap((file) =>
+    file.warnings.map((warning) => `\`${file.path}\`: ${warning}`),
+  );
+
+  if (appliedWarnings.length > 0) {
+    if (outcome.parseWarnings.length === 0) {
+      lines.push("", "## Warnings");
+    }
+
+    for (const warning of appliedWarnings) {
       lines.push(`- ${warning}`);
     }
+  }
+
+  if (appliedCount === 0 && outcome.failures.length === 0) {
+    lines.push(
+      "",
+      "No block was applied. Ask the chat to resend the change as complete files (or a " +
+        "unified diff for files too large to reproduce), or run " +
+        "`Chat Patch: Copy Chat Instructions` and paste the instructions before asking again.",
+    );
   }
 
   if (outcome.failures.length > 0) {
@@ -564,87 +928,51 @@ function formatReport(outcome: ApplyOutcome): string {
 
     lines.push(
       "",
-      "Re-read the current file(s) above and reply with corrected SEARCH/REPLACE blocks " +
-        "only for the failed paths.",
+      "Re-read the current file(s) above and reply with complete replacement files (or a " +
+        "unified diff when a file is too large to reproduce) only for the failed paths.",
     );
   }
 
   return `${lines.join("\n")}\n`;
 }
 
-function formatPreview(parsed: ParsedPatchDocument): string {
-  const groups = new Map<string, PatchEdit[]>();
-
-  for (const edit of parsed.edits) {
-    const group = groups.get(edit.path);
-
-    if (group == null) {
-      groups.set(edit.path, [edit]);
-    } else {
-      group.push(edit);
-    }
-  }
-
-  const lines = [
-    "# Chat patch preview",
-    "",
-    `${parsed.edits.length} edit(s) across ${groups.size} file(s).`,
-    "",
-  ];
-
-  for (const [path, edits] of groups) {
-    const kinds = new Set(edits.map((edit) => edit.kind));
-    const kind = kinds.has("writeFile")
-      ? "full file"
-      : kinds.has("unifiedDiff")
-        ? "unified diff"
-        : kinds.has("deleteFile")
-          ? "delete"
-          : "search/replace";
-
-    lines.push(`## ${path}`, "", `${edits.length} block(s) · ${kind}`, "");
-
-    for (const edit of edits) {
-      lines.push(fencedBlock("text", edit.raw), "");
-    }
-  }
-
-  if (parsed.warnings.length > 0) {
-    lines.push("## Warnings", "");
-
-    for (const warning of parsed.warnings) {
-      lines.push(`- ${warning.message}`);
-    }
-  }
-
-  return `${lines.join("\n")}\n`;
-}
-
-async function undoAppliedFiles(vscode: typeof vscodeType, files: AppliedFile[]): Promise<boolean> {
-  const replacements: Array<{ file: AppliedFile; current: string }> = [];
-  const creates: AppliedFile[] = [];
+/**
+ * Restore a batch of applied files to their "before" state (undo) or "after"
+ * state (redo).
+ */
+async function restoreAppliedFiles(
+  vscode: typeof vscodeType,
+  files: AppliedFile[],
+  target: "before" | "after",
+): Promise<boolean> {
+  const replacements: Array<{ file: AppliedFile; current: string; content: string }> = [];
+  const creates: Array<{ file: AppliedFile; content: string }> = [];
   const deletes: AppliedFile[] = [];
 
   for (const file of files) {
-    if (file.before === undefined) {
-      deletes.push(file);
+    const content = target === "before" ? file.before : file.after;
+    const current = await readWorkspaceText(vscode, file.uri);
+
+    if (content === undefined) {
+      if (current !== undefined) {
+        deletes.push(file);
+      }
+
       continue;
     }
 
-    const current = await readWorkspaceText(vscode, file.uri);
-
     if (current === undefined) {
-      creates.push(file);
+      creates.push({ file, content });
     } else {
-      replacements.push({ file, current });
+      replacements.push({ file, current, content });
     }
   }
 
   if (replacements.length > 0) {
     const edit = new vscode.WorkspaceEdit();
 
-    for (const { file, current } of replacements) {
-      edit.replace(file.uri, fullTextRange(vscode, current), file.before!);
+    for (const { file, current, content } of replacements) {
+      edit.replace(file.uri, fullTextRange(vscode, current), content);
     }
 
     let applied = false;
@@ -653,7 +981,9 @@ async function undoAppliedFiles(vscode: typeof vscodeType, files: AppliedFile[])
       applied = await vscode.workspace.applyEdit(edit);
     } catch (error) {
       void vscode.window.showErrorMessage(
-        `Chat Patch: could not undo: ${error instanceof Error ? error.message : String(error)}`,
+        `Chat Patch: could not restore files: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
       );
 
       return false;
@@ -661,7 +991,7 @@ async function undoAppliedFiles(vscode: typeof vscodeType, files: AppliedFile[])
 
     if (!applied) {
       void vscode.window.showErrorMessage(
-        "Chat Patch: the workspace rejected the undo edit. No files were reverted.",
+        "Chat Patch: the workspace rejected the restore edit. No files were changed.",
       );
 
       return false;
@@ -671,15 +1001,15 @@ async function undoAppliedFiles(vscode: typeof vscodeType, files: AppliedFile[])
       try {
         await vscode.workspace.save(file.uri);
       } catch {
-        // Saving is best effort; the buffer still has the reverted content.
+        // Saving is best effort; the buffer still has the restored content.
       }
     }
   }
 
-  for (const file of creates) {
+  for (const { file, content } of creates) {
     try {
       await ensureWorkspaceDirectory(vscode, parentUri(vscode, file.uri));
-      await vscode.workspace.fs.writeFile(file.uri, new TextEncoder().encode(file.before ?? ""));
+      await vscode.workspace.fs.writeFile(file.uri, new TextEncoder().encode(content));
     } catch (error) {
       void vscode.window.showErrorMessage(
         `Chat Patch: could not restore ${file.path}: ${
@@ -712,25 +1042,278 @@ async function undoAppliedFiles(vscode: typeof vscodeType, files: AppliedFile[])
   return true;
 }
 
+type AppliedBatch = {
+  id: number;
+  timestamp: number;
+  files: AppliedFile[];
+  report: string;
+  summary: string;
+};
+
+type StoredAppliedFile = Omit<AppliedFile, "uri">;
+
+type StoredBatch = Omit<AppliedBatch, "files"> & {
+  files: StoredAppliedFile[];
+};
+
+type StoredHistory = {
+  history: StoredBatch[];
+  redo: StoredBatch[];
+};
+
+function serializeBatch(batch: AppliedBatch): StoredBatch {
+  return {
+    ...batch,
+    files: batch.files.map(({ uri: _uri, ...file }) => file),
+  };
+}
+
+function deserializeBatch(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  batch: StoredBatch,
+): AppliedBatch {
+  return {
+    ...batch,
+    files: batch.files.map((file) => ({
+      ...file,
+      uri: vscode.Uri.joinPath(rootUri, ...file.path.split("/")),
+    })),
+  };
+}
+
+function formatBatchSummary(files: AppliedFile[], replacements: number): string {
+  let added = 0;
+  let removed = 0;
+
+  for (const file of files) {
+    const stats = lineStats(file.before, file.after);
+    added += stats.added;
+    removed += stats.removed;
+  }
+
+  return `${files.length} file(s), ${replacements} edit(s), +${added} −${removed}`;
+}
+
+function formatHistoryDocument(history: AppliedBatch[], redo: AppliedBatch[]): string {
+  const lines: string[] = [
+    "# Chat patch history",
+    "",
+    "Newest apply first. History and undo snapshots are stored in this workspace's browser database.",
+    "",
+  ];
+
+  if (history.length === 0) {
+    lines.push("No applied patches in this session yet.", "");
+  } else {
+    lines.push("## Applied", "");
+
+    for (const batch of [...history].reverse()) {
+      lines.push(
+        `### ${batch.id}. ${new Date(batch.timestamp).toLocaleString()} — ${batch.summary}`,
+        "",
+      );
+
+      for (const file of batch.files) {
+        lines.push(`- \`${file.path}\` — ${descriptionFor(file)}`);
+      }
+
+      lines.push("");
+    }
+  }
+
+  if (redo.length > 0) {
+    lines.push("## Available to redo", "");
+
+    for (const batch of [...redo].reverse()) {
+      lines.push(
+        `### ${batch.id}. ${new Date(batch.timestamp).toLocaleString()} — ${batch.summary}`,
+        "",
+      );
+
+      for (const file of batch.files) {
+        lines.push(`- \`${file.path}\` — ${descriptionFor(file)}`);
+      }
+
+      lines.push("");
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
 export default {
   id: "patch",
 
   async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
     const { vscode, outputChannel, workspaceRootUri } = context;
 
-    let lastApplied: AppliedFile[] | undefined;
     let lastReport: string | undefined;
     let applying = false;
+    let history: AppliedBatch[] = [];
+    let redoStack: AppliedBatch[] = [];
+    let nextBatchId = 1;
+    let patchDbPromise: ReturnType<typeof openDB> | undefined;
+    const historyKey = workspaceRootUri.toString();
+
+    function patchDb(): ReturnType<typeof openDB> {
+      patchDbPromise ??= openDB(PATCH_HISTORY_DB, 1, [PATCH_HISTORY_STORE]);
+
+      return patchDbPromise;
+    }
+
+    async function loadHistory(): Promise<void> {
+      try {
+        const db = await patchDb();
+        const stored = (await db.get(PATCH_HISTORY_STORE, historyKey)) as StoredHistory | undefined;
+
+        if (stored == null) {
+          return;
+        }
+
+        history = (stored.history ?? []).map((batch) =>
+          deserializeBatch(vscode, workspaceRootUri, batch),
+        );
+        redoStack = (stored.redo ?? []).map((batch) =>
+          deserializeBatch(vscode, workspaceRootUri, batch),
+        );
+
+        const highestId = Math.max(
+          0,
+          ...history.map((batch) => batch.id),
+          ...redoStack.map((batch) => batch.id),
+        );
+
+        nextBatchId = highestId + 1;
+        lastReport = history[history.length - 1]?.report;
+      } catch (error) {
+        outputChannel.appendLine(
+          `[patch] could not load history: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    async function saveHistory(): Promise<void> {
+      try {
+        while (history.length > MAX_HISTORY_BATCHES) {
+          history.shift();
+        }
+
+        while (redoStack.length > MAX_HISTORY_BATCHES) {
+          redoStack.shift();
+        }
+
+        let stored: StoredHistory = {
+          history: history.map(serializeBatch),
+          redo: redoStack.map(serializeBatch),
+        };
+        let serialized = JSON.stringify(stored);
+
+        while (
+          serialized.length > MAX_HISTORY_SERIALIZED &&
+          (history.length > 0 || redoStack.length > 0)
+        ) {
+          if (redoStack.length > 0) {
+            redoStack.shift();
+          } else if (history.length > 1) {
+            history.shift();
+          } else {
+            break;
+          }
+
+          stored = {
+            history: history.map(serializeBatch),
+            redo: redoStack.map(serializeBatch),
+          };
+          serialized = JSON.stringify(stored);
+        }
+
+        if (serialized.length > MAX_HISTORY_SERIALIZED) {
+          outputChannel.appendLine(
+            "[patch] history is too large to persist; keeping it in memory for this session.",
+          );
+
+          return;
+        }
+
+        const db = await patchDb();
+        await db.put(PATCH_HISTORY_STORE, stored, historyKey);
+      } catch (error) {
+        outputChannel.appendLine(
+          `[patch] could not save history: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    let historySaveQueue: Promise<void> = Promise.resolve();
+
+    function scheduleHistorySave(): void {
+      historySaveQueue = historySaveQueue.then(saveHistory, saveHistory);
+    }
+
+    const historyLoaded = loadHistory();
+
+    function recordAppliedBatch(outcome: ApplyOutcome, report: string): AppliedBatch | undefined {
+      if (outcome.applied.length === 0) {
+        return undefined;
+      }
+
+      const batch: AppliedBatch = {
+        id: nextBatchId,
+        timestamp: Date.now(),
+        files: outcome.applied,
+        report,
+        summary: formatBatchSummary(outcome.applied, outcome.replacements),
+      };
+
+      nextBatchId += 1;
+      history.push(batch);
+      redoStack = [];
+
+      while (history.length > MAX_HISTORY_BATCHES) {
+        history.shift();
+      }
+
+      scheduleHistorySave();
+
+      return batch;
+    }
+
+    async function changedFiles(
+      files: AppliedFile[],
+      expected: "before" | "after",
+    ): Promise<string[]> {
+      const changed: string[] = [];
+
+      for (const file of files) {
+        const wanted = expected === "before" ? file.before : file.after;
+        const current = await readWorkspaceText(vscode, file.uri);
+
+        if (wanted === undefined ? current !== undefined : current !== wanted) {
+          changed.push(file.path);
+        }
+      }
+
+      return changed;
+    }
 
     await contributeExtensionManifest({
       id: "patch",
       displayName: "Dataverse IDE Patch",
       description:
-        "Apply targeted SEARCH/REPLACE, diff, or full-file edits pasted from an external chat.",
+        "Apply full-file, diff, or targeted SEARCH/REPLACE edits pasted from an external chat.",
       commands: [
         {
           command: COMMAND_APPLY_CLIPBOARD,
           title: "Chat Patch: Apply from Clipboard",
+        },
+        {
+          command: COMMAND_APPLY_SELECTED,
+          title: "Chat Patch: Apply Selected Files from Clipboard",
         },
         {
           command: COMMAND_APPLY_EDITOR,
@@ -745,12 +1328,24 @@ export default {
           title: "Chat Patch: Copy Chat Instructions",
         },
         {
+          command: COMMAND_CHOOSE_FORMAT,
+          title: "Chat Patch: Choose Reply Format",
+        },
+        {
           command: COMMAND_COPY_REPORT,
           title: "Chat Patch: Copy Last Report",
         },
         {
           command: COMMAND_UNDO,
           title: "Chat Patch: Undo Last Apply",
+        },
+        {
+          command: COMMAND_REDO,
+          title: "Chat Patch: Redo Last Undo",
+        },
+        {
+          command: COMMAND_HISTORY,
+          title: "Chat Patch: Show Apply History",
         },
         {
           command: COMMAND_NEW_BUFFER,
@@ -760,8 +1355,8 @@ export default {
       keybindings: [
         {
           command: COMMAND_APPLY_CLIPBOARD,
-          key: "ctrl+alt+v",
-          mac: "cmd+alt+v",
+          key: "ctrl+alt+shift+v",
+          mac: "cmd+alt+shift+v",
         },
       ],
       configuration: {
@@ -807,12 +1402,49 @@ export default {
               "Save changed files after applying so the edits are on disk immediately. " +
               "Edits are still undoable from the editor when this is off.",
           },
+          [`${CONFIG_SECTION}.${SETTING_REPLY_FORMAT}`]: {
+            type: "string",
+            enum: PATCH_REPLY_FORMATS.map((format) => format.id),
+            enumDescriptions: PATCH_REPLY_FORMATS.map((format) => format.description),
+            default: DEFAULT_REPLY_FORMAT,
+            scope: "window",
+            markdownDescription:
+              "Response format requested by `Chat Patch: Copy Chat Instructions`. The default " +
+              "`wrapped` puts one outer four-backtick block around all files, with each file " +
+              "as a complete file or a per-file diff, giving one code-block Copy target across " +
+              "chat clients. `full` uses per-file fences, `nofence` uses explicit === FILE === " +
+              "markers for apps that strip code fences, `diff` asks for a unified diff, " +
+              "`search` for SEARCH/REPLACE blocks, and `compact` for the shortest full-file " +
+              "instructions.",
+          },
+          [`${CONFIG_SECTION}.${SETTING_GUARD_FULL_FILES}`]: {
+            type: "boolean",
+            default: true,
+            scope: "window",
+            markdownDescription:
+              "Before writing a full-file replacement, check for placeholder lines (`...`, " +
+              "`// rest of file`) and suspiciously large shrink. A confirmation lists the " +
+              "files so a truncated chat reply cannot silently replace a file.",
+          },
+          [`${CONFIG_SECTION}.${SETTING_GUARD_SHRINK_PERCENT}`]: {
+            type: "number",
+            default: 20,
+            minimum: 0,
+            maximum: 100,
+            scope: "window",
+            markdownDescription:
+              "Warn when a full-file replacement keeps fewer than this percentage of the " +
+              "original lines (for files with at least 20 lines). Set `0` to disable the " +
+              "shrink check; placeholder checks still run.",
+          },
         },
       },
       readme: true,
     });
 
     async function copyReport(): Promise<void> {
+      await historyLoaded;
+
       if (lastReport == null) {
         void vscode.window.showInformationMessage(
           "Chat Patch: there is no report yet. Apply a patch first.",
@@ -828,28 +1460,27 @@ export default {
     }
 
     async function undoLastApply(): Promise<void> {
-      if (lastApplied == null || lastApplied.length === 0) {
+      if (applying) {
+        void vscode.window.showWarningMessage("Chat Patch: an apply is still in progress.");
+
+        return;
+      }
+
+      await historyLoaded;
+
+      const batch = history[history.length - 1];
+
+      if (batch == null) {
         void vscode.window.showInformationMessage("Chat Patch: there is no applied patch to undo.");
 
         return;
       }
 
-      const changedSince: string[] = [];
-
-      for (const file of lastApplied) {
-        const current = await readWorkspaceText(vscode, file.uri);
-
-        if (
-          (file.after === undefined && current !== undefined) ||
-          (file.after !== undefined && current !== file.after)
-        ) {
-          changedSince.push(file.path);
-        }
-      }
+      const changedSince = await changedFiles(batch.files, "after");
 
       if (changedSince.length > 0) {
         const choice = await vscode.window.showWarningMessage(
-          `Chat Patch: these files changed after the patch was applied:\n\n${changedSince.join("\n")}` +
+          `Chat Patch: these files changed after that apply:\n\n${changedSince.join("\n")}` +
             "\n\nUndo anyway?",
           { modal: true },
           "Undo Anyway",
@@ -860,21 +1491,150 @@ export default {
         }
       }
 
-      const filesToUndo = [...lastApplied];
-
-      if (!(await undoAppliedFiles(vscode, filesToUndo))) {
+      if (!(await restoreAppliedFiles(vscode, batch.files, "before"))) {
         return;
       }
 
-      lastApplied = undefined;
-      outputChannel.appendLine(`[patch] reverted ${filesToUndo.length} file(s).`);
+      history.pop();
+      redoStack.push(batch);
+      scheduleHistorySave();
+      outputChannel.appendLine(`[patch] undo apply ${batch.id}: ${batch.summary}`);
 
       void vscode.window.showInformationMessage(
-        `Chat Patch: reverted ${filesToUndo.length} file(s).`,
+        `Chat Patch: reverted ${batch.files.length} file(s). ` +
+          `${history.length} older apply(ies) remain available to undo.`,
       );
     }
 
-    async function applyText(text: string, sourceLabel: string): Promise<void> {
+    async function redoLastUndo(): Promise<void> {
+      if (applying) {
+        void vscode.window.showWarningMessage("Chat Patch: an apply is still in progress.");
+
+        return;
+      }
+
+      await historyLoaded;
+
+      const batch = redoStack[redoStack.length - 1];
+
+      if (batch == null) {
+        void vscode.window.showInformationMessage("Chat Patch: there is no undone patch to redo.");
+
+        return;
+      }
+
+      const changedSince = await changedFiles(batch.files, "before");
+
+      if (changedSince.length > 0) {
+        const choice = await vscode.window.showWarningMessage(
+          `Chat Patch: these files changed after the undo:\n\n${changedSince.join("\n")}` +
+            "\n\nRedo anyway?",
+          { modal: true },
+          "Redo Anyway",
+        );
+
+        if (choice !== "Redo Anyway") {
+          return;
+        }
+      }
+
+      if (!(await restoreAppliedFiles(vscode, batch.files, "after"))) {
+        return;
+      }
+
+      redoStack.pop();
+      history.push(batch);
+      scheduleHistorySave();
+      outputChannel.appendLine(`[patch] redo apply ${batch.id}: ${batch.summary}`);
+
+      void vscode.window.showInformationMessage(
+        `Chat Patch: re-applied ${batch.files.length} file(s).`,
+      );
+    }
+
+    async function showApplyHistory(): Promise<void> {
+      await historyLoaded;
+
+      if (history.length === 0 && redoStack.length === 0) {
+        void vscode.window.showInformationMessage(
+          "Chat Patch: no applied patches in this workspace yet.",
+        );
+
+        return;
+      }
+
+      const document = await vscode.workspace.openTextDocument({
+        content: formatHistoryDocument(history, redoStack),
+        language: "markdown",
+      });
+
+      await vscode.window.showTextDocument(document, { preview: true });
+    }
+
+    type ApplyTextOptions = {
+      chooseFiles?: boolean;
+    };
+
+    function logApplySummary(outcome: ApplyOutcome, sourceLabel: string): void {
+      let added = 0;
+      let removed = 0;
+
+      for (const file of outcome.applied) {
+        const stats = lineStats(file.before, file.after);
+        added += stats.added;
+        removed += stats.removed;
+      }
+
+      outputChannel.appendLine("[patch] ────────────────────────────────────────");
+      outputChannel.appendLine(`[patch] ${new Date().toISOString()} · ${sourceLabel}`);
+      outputChannel.appendLine(
+        `[patch] applied ${outcome.applied.length} file(s), ${outcome.replacements} edit(s), ` +
+          `+${added} −${removed}`,
+      );
+
+      for (const file of outcome.applied) {
+        const kind = file.before === undefined ? "A" : file.after === undefined ? "D" : "M";
+        const stats = lineStats(file.before, file.after);
+
+        outputChannel.appendLine(
+          `[patch]   ${kind} ${file.path} — ${descriptionFor(file)}, ` +
+            `+${stats.added} −${stats.removed}`,
+        );
+      }
+
+      for (const failure of outcome.failures) {
+        outputChannel.appendLine(
+          `[patch]   ! ${failure.path ?? "(unknown file)"} — ${failure.reason}`,
+        );
+      }
+
+      const actionableWarnings = outcome.parseWarnings.filter((warning) => warning.kind !== "info");
+      const infoWarnings = outcome.parseWarnings.filter((warning) => warning.kind === "info");
+
+      if (actionableWarnings.length > 0) {
+        outputChannel.appendLine(`[patch] warnings (${actionableWarnings.length}):`);
+
+        for (const warning of actionableWarnings) {
+          outputChannel.appendLine(`[patch]   - ${warning.message}`);
+        }
+      }
+
+      if (infoWarnings.length > 0) {
+        outputChannel.appendLine(`[patch] info (${infoWarnings.length}):`);
+
+        for (const warning of infoWarnings) {
+          outputChannel.appendLine(`[patch]   - ${warning.message}`);
+        }
+      }
+
+      outputChannel.appendLine("[patch] ────────────────────────────────────────");
+    }
+
+    async function applyText(
+      text: string,
+      sourceLabel: string,
+      options: ApplyTextOptions = {},
+    ): Promise<void> {
       if (applying) {
         void vscode.window.showWarningMessage("Chat Patch: another patch is still being applied.");
 
@@ -882,8 +1642,16 @@ export default {
       }
 
       applying = true;
+      /*
+       * The guard is released before the result notification is shown so a
+       * lingering notification cannot block the next apply. `guardOwned`
+       * keeps this run's finally from clearing a newer run's guard.
+       */
+      let guardOwned = true;
 
       try {
+        await historyLoaded;
+
         const configuration = readConfiguration(vscode, workspaceRootUri);
         const parsed = parsePatchDocument(text);
 
@@ -899,14 +1667,22 @@ export default {
             parseWarnings: parsed.warnings,
           });
 
+          /*
+           * Nothing is being written, so the next clipboard apply must not be
+           * blocked while this notification waits for a click.
+           */
+          applying = false;
+          guardOwned = false;
+
           const choice = await vscode.window.showWarningMessage(
-            "Chat Patch: no patch blocks found. Use `### File: path` plus SEARCH/REPLACE blocks, " +
-              "a diff fence, or a full-file block.",
+            "Chat Patch: no patch blocks found. Ask the chat for complete files using " +
+              "`### File: path` plus a fenced block, or a unified diff for files too large to " +
+              "reproduce.",
             "Copy Instructions",
           );
 
           if (choice === "Copy Instructions") {
-            await vscode.env.clipboard.writeText(PATCH_PROMPT);
+            await vscode.env.clipboard.writeText(buildPatchPrompt(configuration.replyFormat));
           }
 
           return;
@@ -925,27 +1701,54 @@ export default {
           }
         }
 
-        const outcome = await applyParsedEdits(vscode, workspaceRootUri, parsed, configuration);
+        const plan = await buildApplyPlan(vscode, workspaceRootUri, parsed, configuration);
+        let files = plan.pending;
 
-        lastReport = formatReport(outcome);
+        if (options.chooseFiles && files.length > 0) {
+          const selected = await selectPlannedFiles(vscode, plan, configuration);
 
-        for (const file of outcome.applied) {
-          outputChannel.appendLine(`[patch] ${file.path}: ${descriptionFor(file)}`);
+          if (selected == null) {
+            return;
+          }
+
+          if (selected.length === 0) {
+            void vscode.window.showInformationMessage(
+              "Chat Patch: no files were selected; nothing was written.",
+            );
+
+            return;
+          }
+
+          files = selected;
         }
 
-        for (const failure of outcome.failures) {
-          outputChannel.appendLine(
-            `[patch] failed ${failure.path ?? "(unknown file)"}: ${failure.reason}`,
-          );
+        const findings = guardFindings(files, configuration);
+        const guard = await confirmGuardedFiles(vscode, findings);
+
+        if (guard === "cancel") {
+          return;
         }
 
-        if (outcome.applied.length > 0) {
-          lastApplied = outcome.applied;
+        if (guard === "preview") {
+          await showPreview(vscode, planForFiles(plan, files), findings);
+
+          return;
         }
 
+        const outcome = await commitApplyPlan(vscode, planForFiles(plan, files), configuration);
+        const report = formatReport(outcome);
+        lastReport = report;
+
+        logApplySummary(outcome, sourceLabel);
+
+        const batch = recordAppliedBatch(outcome, report);
+        const batchId = batch?.id;
         const actions: string[] = [];
+        const actionableWarnings = outcome.parseWarnings.filter(
+          (warning) => warning.kind !== "info",
+        );
 
-        if (outcome.applied.length > 0) {
+        if (batch != null) {
           actions.push("Undo");
         }
 
@@ -957,16 +1760,37 @@ export default {
           actions.push("Copy Report");
         }
 
+        /*
+         * The write is finished. Release the guard before awaiting the
+         * notification, otherwise a failure notification left on screen makes
+         * every later apply report "another patch is still being applied".
+         */
+        applying = false;
+        guardOwned = false;
+
         let choice: string | undefined;
 
         if (outcome.failures.length > 0) {
+          const warningPart =
+            actionableWarnings.length > 0
+              ? `; ${actionableWarnings.length} block(s) need attention`
+              : "";
+
           choice = await vscode.window.showWarningMessage(
-            `Chat Patch: applied ${outcome.applied.length} file(s); ${outcome.failures.length} failed.`,
+            `Chat Patch: applied ${outcome.applied.length} file(s); ` +
+              `${outcome.failures.length} failed${warningPart}.`,
             ...actions,
           );
         } else if (outcome.applied.length === 0) {
           choice = await vscode.window.showWarningMessage(
             "Chat Patch: nothing was applied (the files were already up to date or no edits matched).",
+            ...actions,
+          );
+        } else if (actionableWarnings.length > 0) {
+          choice = await vscode.window.showWarningMessage(
+            `Chat Patch: applied ${outcome.applied.length} file(s); ` +
+              `${actionableWarnings.length} block(s) were skipped or need attention. ` +
+              "Choose Copy Report for details.",
             ...actions,
           );
         } else {
@@ -977,16 +1801,32 @@ export default {
         }
 
         if (choice === "Undo") {
-          await undoLastApply();
+          const latest = history[history.length - 1];
+
+          if (batchId == null || latest?.id !== batchId) {
+            void vscode.window.showInformationMessage(
+              "Chat Patch: a newer patch was applied after this notification appeared, so " +
+                "this Undo was ignored. Use `Chat Patch: Undo Last Apply` for the latest one.",
+            );
+          } else {
+            await undoLastApply();
+          }
         } else if (choice === "Copy Report") {
           await copyReport();
         }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+
+        outputChannel.appendLine(`[patch] ${sourceLabel} failed: ${message}`);
+        void vscode.window.showErrorMessage(`Chat Patch: ${message}`);
       } finally {
-        applying = false;
+        if (guardOwned) {
+          applying = false;
+        }
       }
     }
 
-    async function applyFromClipboard(): Promise<void> {
+    async function readClipboardText(): Promise<string | undefined> {
       let text: string;
 
       try {
@@ -1003,7 +1843,7 @@ export default {
           await vscode.commands.executeCommand(COMMAND_NEW_BUFFER);
         }
 
-        return;
+        return undefined;
       }
 
       if (text.trim() === "") {
@@ -1017,30 +1857,38 @@ export default {
           await vscode.commands.executeCommand(COMMAND_NEW_BUFFER);
         }
 
-        return;
+        return undefined;
       }
 
-      await applyText(text, "clipboard");
+      return text;
+    }
+
+    async function applyFromClipboard(): Promise<void> {
+      const text = await readClipboardText();
+
+      if (text != null) {
+        await applyText(text, "clipboard");
+      }
+    }
+
+    async function applySelectedFromClipboard(): Promise<void> {
+      const text = await readClipboardText();
+
+      if (text != null) {
+        await applyText(text, "clipboard selection", { chooseFiles: true });
+      }
     }
 
     async function previewFromClipboard(): Promise<void> {
-      let text: string;
+      const text = await readClipboardText();
 
-      try {
-        text = await vscode.env.clipboard.readText();
-      } catch (error) {
-        void vscode.window.showWarningMessage(
-          `Chat Patch: could not read the clipboard: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-
+      if (text == null) {
         return;
       }
 
       const parsed = parsePatchDocument(text);
 
-      if (parsed.edits.length === 0) {
+      if (parsed.edits.length === 0 && parsed.warnings.length === 0) {
         void vscode.window.showWarningMessage(
           "Chat Patch: no patch blocks found in the clipboard.",
         );
@@ -1048,12 +1896,52 @@ export default {
         return;
       }
 
-      const document = await vscode.workspace.openTextDocument({
-        content: formatPreview(parsed),
-        language: "markdown",
-      });
+      const configuration = readConfiguration(vscode, workspaceRootUri);
+      const plan = await buildApplyPlan(vscode, workspaceRootUri, parsed, configuration);
+      const findings = guardFindings(plan.pending, configuration);
 
-      await vscode.window.showTextDocument(document, { preview: true });
+      await showPreview(vscode, plan, findings);
+    }
+
+    async function chooseReplyFormat(): Promise<void> {
+      const configuration = readConfiguration(vscode, workspaceRootUri);
+      const picked = await vscode.window.showQuickPick(
+        PATCH_REPLY_FORMATS.map((format) => ({
+          label: format.label,
+          description:
+            format.id === configuration.replyFormat
+              ? `${format.description} (current)`
+              : format.description,
+          id: format.id,
+        })),
+        {
+          title: "Chat Patch: reply format",
+          placeHolder: "Choose the format the chat should send back.",
+        },
+      );
+
+      if (picked == null) {
+        return;
+      }
+
+      try {
+        await vscode.workspace
+          .getConfiguration(CONFIG_SECTION, workspaceRootUri)
+          .update(SETTING_REPLY_FORMAT, picked.id, vscode.ConfigurationTarget.Workspace);
+        replyFormatOverride = undefined;
+      } catch (error) {
+        replyFormatOverride = picked.id;
+        outputChannel.appendLine(
+          `[patch] could not save reply format: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+
+      await vscode.env.clipboard.writeText(buildPatchPrompt(picked.id));
+      void vscode.window.showInformationMessage(
+        `Chat Patch: reply format set to "${picked.label}". Instructions copied.`,
+      );
     }
 
     async function applyFromEditor(): Promise<void> {
@@ -1091,16 +1979,23 @@ export default {
 
     const disposables: vscodeType.Disposable[] = [
       vscode.commands.registerCommand(COMMAND_APPLY_CLIPBOARD, applyFromClipboard),
+      vscode.commands.registerCommand(COMMAND_APPLY_SELECTED, applySelectedFromClipboard),
       vscode.commands.registerCommand(COMMAND_APPLY_EDITOR, applyFromEditor),
       vscode.commands.registerCommand(COMMAND_PREVIEW_CLIPBOARD, previewFromClipboard),
       vscode.commands.registerCommand(COMMAND_COPY_PROMPT, async () => {
-        await vscode.env.clipboard.writeText(PATCH_PROMPT);
+        const configuration = readConfiguration(vscode, workspaceRootUri);
+
+        await vscode.env.clipboard.writeText(buildPatchPrompt(configuration.replyFormat));
         void vscode.window.showInformationMessage(
-          "Chat Patch: instructions copied. Paste them into the chat before asking for changes.",
+          `Chat Patch: instructions copied (${configuration.replyFormat} format). ` +
+            "Paste them into the chat before asking for changes.",
         );
       }),
+      vscode.commands.registerCommand(COMMAND_CHOOSE_FORMAT, chooseReplyFormat),
       vscode.commands.registerCommand(COMMAND_COPY_REPORT, copyReport),
       vscode.commands.registerCommand(COMMAND_UNDO, undoLastApply),
+      vscode.commands.registerCommand(COMMAND_REDO, redoLastUndo),
+      vscode.commands.registerCommand(COMMAND_HISTORY, showApplyHistory),
       vscode.commands.registerCommand(COMMAND_NEW_BUFFER, newPatchBuffer),
     ];
 

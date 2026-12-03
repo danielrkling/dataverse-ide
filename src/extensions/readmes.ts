@@ -1,4 +1,5 @@
 import aiChat from "./ai-chat/README.md?raw";
+import bridge from "./bridge/README.md?raw";
 import dataverse from "./dataverse/README.md?raw";
 import esbuild from "./esbuild/README.md?raw";
 import flatten from "./flatten/README.md?raw";
@@ -8,6 +9,7 @@ import html from "./html/README.md?raw";
 import nodeRuntime from "./node-runtime/README.md?raw";
 import npm from "./npm/README.md?raw";
 import patch from "./patch/README.md?raw";
+import proxy from "./proxy/README.md?raw";
 import tailwind from "./tailwind/README.md?raw";
 import terminal from "./terminal/README.md?raw";
 import vsix from "./vsix/README.md?raw";
@@ -22,6 +24,7 @@ import welcome from "./welcome/README.md?raw";
  * (for example an OPFS workspace without a directory handle).
  */
 export const extensionReadmes: Record<string, string> = {
+  proxy,
   git,
   dataverse,
   esbuild,
@@ -33,6 +36,7 @@ export const extensionReadmes: Record<string, string> = {
   tailwind,
   flatten,
   patch,
+  bridge,
   welcome,
   "ai-chat": aiChat,
   vsix,

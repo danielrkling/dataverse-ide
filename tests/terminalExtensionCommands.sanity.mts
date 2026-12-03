@@ -58,6 +58,9 @@ const vscode = {
         case "dataverseIde.flatten.configured":
           return "#src#1.md";
 
+        case "dataverseIde.flatten.copyConfigured":
+          return 3;
+
         case "dataverseIde.dataverse.uploadConfiguredFiles":
         case "dataverseIde.dataverse.uploadSelection":
           return { files: 2, uploaded: 2, failures: [] };
@@ -149,6 +152,36 @@ try {
   result = await run("flatten", ["--configured"]);
   assert.equal(result.exitCode, 0);
   assert.equal(calls.at(-1)?.command, "dataverseIde.flatten.configured");
+
+  result = await run("flatten", ["--config", "context"]);
+  assert.equal(result.exitCode, 0);
+  assert.equal(calls.at(-1)?.command, "dataverseIde.flatten.configured");
+  assert.deepEqual(calls.at(-1)?.args[0], {
+    configuration: "context",
+    interactive: false,
+  });
+
+  result = await run("flatten", ["--copy"]);
+  assert.equal(result.exitCode, 0);
+  assert.equal(calls.at(-1)?.command, "dataverseIde.flatten.copyConfigured");
+  assert.deepEqual(calls.at(-1)?.args[0], { interactive: false });
+  assert.match(result.stdout, /copied 3 file/);
+
+  result = await run("flatten", ["--copy", "--config", "context"]);
+  assert.equal(result.exitCode, 0);
+  assert.equal(calls.at(-1)?.command, "dataverseIde.flatten.copyConfigured");
+  assert.deepEqual(calls.at(-1)?.args[0], {
+    configuration: "context",
+    interactive: false,
+  });
+
+  result = await run("flatten", ["--copy", "src"]);
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, /does not accept paths/);
+
+  result = await run("flatten", ["--list"]);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stdout, /configurations:/);
 
   result = await run("flatten", ["--wat"]);
   assert.equal(result.exitCode, 1);

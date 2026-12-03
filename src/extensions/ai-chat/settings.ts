@@ -1,5 +1,7 @@
 import type * as vscodeType from "vscode";
 
+import { readProxySettings } from "../proxy/settings.js";
+
 /*
  * Settings shared by the chat surfaces (sidebar + editor tab) and the agent
  * harness. Values come from the regular VS Code configuration service, so
@@ -79,11 +81,12 @@ export function readAiChatSettings(
   workspaceRootUri?: vscodeType.Uri,
 ): AiChatSettings {
   const config = vscode.workspace.getConfiguration(CONFIG_SECTION, workspaceRootUri ?? null);
+  const proxy = readProxySettings(vscode, workspaceRootUri);
 
   return {
     baseUrl: stringSetting(config, "baseUrl", DEFAULT_BASE_URL) || DEFAULT_BASE_URL,
     apiVersion: stringSetting(config, "apiVersion", ""),
-    proxyUrl: stringSetting(config, "proxyUrl", ""),
+    proxyUrl: proxy.useForAiChat ? proxy.proxyUrl : "",
     model: stringSetting(config, "model", DEFAULT_MODEL) || DEFAULT_MODEL,
     systemPrompt: stringSetting(config, "systemPrompt", DEFAULT_SYSTEM_PROMPT),
     environmentContext: stringSetting(config, "environmentContext", ""),

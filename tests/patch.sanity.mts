@@ -6,7 +6,13 @@
 import { strict as assert } from "node:assert";
 
 import { applyEditsToText, stripLineNumberPrefixes } from "../src/extensions/patch/apply.ts";
+import { analyzeFullFileReplacement, countFileLines } from "../src/extensions/patch/guard.ts";
 import { parsePatchDocument } from "../src/extensions/patch/parse.ts";
+import {
+  buildPatchPrompt,
+  DEFAULT_REPLY_FORMAT,
+  normalizeReplyFormat,
+} from "../src/extensions/patch/prompt.ts";
 
 const options = {
   fuzzy: true,
@@ -116,6 +122,114 @@ BETA
   }
 }
 
+// Chat clients often strip the leading space from blank context lines. The
+// normalizer restores it so the diff still applies.
+{
+  const { edit } = firstEdit(`\`\`\`diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,3 +1,3 @@
+ a
+
+-b
++B
+\`\`\``);
+
+  assert.equal(edit.kind, "unifiedDiff");
+
+  const applied = applyEditsToText("a\n\nb\n", [edit], options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    assert.equal(applied.text, "a\n\nB\n");
+  }
+}
+
+// The same blank-context handling works for a raw diff that is not fenced.
+{
+  const { edit } = firstEdit(`--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,3 +1,3 @@
+ a
+
+-b
++B`);
+
+  assert.equal(edit.kind, "unifiedDiff");
+
+  const applied = applyEditsToText("a\n\nb\n", [edit], options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    assert.equal(applied.text, "a\n\nB\n");
+  }
+}
+
+// A truncated diff reports the missing counts instead of a cryptic parser error.
+{
+  const parsed = parsePatchDocument(`\`\`\`diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,5 +1,5 @@
+ a
+-b
++B
+\`\`\``);
+
+  assert.equal(parsed.edits.length, 0);
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("ended early")));
+}
+
+// A truncated hunk followed by another file is not allowed to swallow the
+// next file's ---/+++ header as diff content.
+{
+  const parsed = parsePatchDocument(`\`\`\`diff
+--- a/src/one.ts
++++ b/src/one.ts
+@@ -1,4 +1,4 @@
+ a
+-b
++B
+--- a/src/two.ts
++++ b/src/two.ts
+@@ -1,2 +1,2 @@
+ x
+-y
++Y
+\`\`\``);
+
+  assert.equal(parsed.edits.length, 0);
+  assert.ok(
+    parsed.warnings.some((warning) => warning.message.includes("before the next file/hunk")),
+  );
+}
+
+// Multiple files can share one diff block without `diff --git` headers.
+{
+  const parsed = parsePatchDocument(`\`\`\`diff
+--- a/src/one.ts
++++ b/src/one.ts
+@@ -1,2 +1,2 @@
+ a
+-b
++B
+--- a/src/two.ts
++++ b/src/two.ts
+@@ -1,2 +1,2 @@
+ x
+-y
++Y
+\`\`\``);
+
+  assert.equal(parsed.edits.length, 2);
+  assert.deepEqual(
+    parsed.edits.map((edit) => edit.path),
+    ["src/one.ts", "src/two.ts"],
+  );
+}
+
 // A bare hunk uses the preceding file heading, and diff paths accept a/ + b/.
 {
   const parsed = parsePatchDocument(`### src/app.ts
@@ -171,6 +285,81 @@ new file mode 100644
   }
 }
 
+// Some chats collapse `>>>>>>> REPLACE` to a bare REPLACE line. Accept it when
+// a ======= separator makes the block unambiguous.
+{
+  const { edit } = firstEdit(`### File: src/app.ts
+<<<<<<< SEARCH
+old
+=======
+new
+REPLACE`);
+
+  assert.equal(edit.kind, "searchReplace");
+
+  if (edit.kind === "searchReplace") {
+    assert.equal(edit.path, "src/app.ts");
+    assert.equal(edit.search, "old");
+    assert.equal(edit.replace, "new");
+  }
+}
+
+// Blank lines around the old/new sections are chat formatting, not code.
+{
+  const { edit } = firstEdit(`### File: src/app.ts
+<<<<<<< SEARCH
+
+
+old
+=======
+
+
+new
+
+
+REPLACE`);
+
+  assert.equal(edit.kind, "searchReplace");
+
+  if (edit.kind === "searchReplace") {
+    assert.equal(edit.search, "old");
+    assert.equal(edit.replace, "new");
+  }
+}
+
+// A literal REPLACE line inside the replacement does not close the block when
+// the standard closing marker is present later.
+{
+  const { edit } = firstEdit(`### File: src/app.ts
+<<<<<<< SEARCH
+old
+=======
+REPLACE
+still replacement
+>>>>>>> REPLACE`);
+
+  assert.equal(edit.kind, "searchReplace");
+
+  if (edit.kind === "searchReplace") {
+    assert.equal(edit.replace, "REPLACE\nstill replacement");
+  }
+}
+
+// A block that starts a new SEARCH before ending is reported as malformed
+// instead of silently consuming the next block.
+{
+  const parsed = parsePatchDocument(`File: src/app.ts
+<<<<<<< SEARCH
+const before = 1;
+REPLACE
+<<<<<<< SEARCH
+const after = 2;
+REPLACE`);
+
+  assert.equal(parsed.edits.length, 0);
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("started before")));
+}
+
 // Path headings followed by a plain fence are full-file replacements.
 {
   const { parsed, edit } = firstEdit(`## src/new-file.ts
@@ -209,6 +398,109 @@ export const created = true;
   }
 }
 
+// Four-backtick full-file fences are valid and keep inner triple-backtick
+// content (for example, a Markdown file) intact.
+{
+  const { edit } = firstEdit(`### File: README.md
+\`\`\`\`md
+# Example
+
+\`\`\`ts
+const a = 1;
+\`\`\`
+\`\`\`\``);
+
+  assert.equal(edit.kind, "writeFile");
+
+  if (edit.kind === "writeFile") {
+    assert.equal(edit.path, "README.md");
+    assert.ok(edit.content.includes("```ts"));
+    assert.ok(edit.content.endsWith("\n"));
+  }
+}
+
+// An outer four-backtick wrapper around a whole response is unwrapped and
+// each inner file block is applied.
+{
+  const parsed = parsePatchDocument(`\`\`\`\`markdown
+### File: src/a.ts
+\`\`\`ts
+const a = 1;
+\`\`\`
+
+### File: src/b.ts
+\`\`\`ts
+const b = 2;
+\`\`\`
+\`\`\`\``);
+
+  assert.equal(parsed.edits.length, 2);
+  assert.deepEqual(
+    parsed.edits.map((edit) => edit.path),
+    ["src/a.ts", "src/b.ts"],
+  );
+}
+
+// A diff whose header path disagrees with its file heading is skipped instead
+// of editing the path from the header.
+{
+  const parsed = parsePatchDocument(`### File: src/expected.ts
+\`\`\`diff
+--- a/src/other.ts
++++ b/src/other.ts
+@@ -1,2 +1,2 @@
+ a
+-b
++B
+\`\`\``);
+
+  assert.equal(parsed.edits.length, 0);
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("Diff path mismatch")));
+}
+
+// One wrapped reply can mix full files and per-file diffs.
+{
+  const parsed = parsePatchDocument(`\`\`\`\`markdown
+### File: src/full.ts
+\`\`\`ts
+const a = 1;
+\`\`\`
+
+### File: src/large.ts
+\`\`\`diff
+--- a/src/large.ts
++++ b/src/large.ts
+@@ -1,2 +1,2 @@
+ a
+-b
++B
+\`\`\`
+\`\`\`\``);
+
+  assert.equal(parsed.edits.length, 2);
+  assert.equal(parsed.edits[0].kind, "writeFile");
+  assert.equal(parsed.edits[1].kind, "unifiedDiff");
+  assert.deepEqual(
+    parsed.edits.map((edit) => edit.path),
+    ["src/full.ts", "src/large.ts"],
+  );
+}
+
+// The exact full-file shape requested by PATCH_PROMPT.
+{
+  const { edit } = firstEdit(`### File: src/created.ts
+\`\`\`\`ts
+export const created = true;
+\`\`\`\``);
+
+  assert.equal(edit.kind, "writeFile");
+
+  if (edit.kind === "writeFile") {
+    assert.equal(edit.path, "src/created.ts");
+    assert.equal(edit.content, "export const created = true;\n");
+  }
+}
+
 // A bare path line directly above a fence, and a wrapped path line, both work
 // as file labels.
 {
@@ -236,6 +528,112 @@ const b = 2;
   if (wrapped.edit.kind === "writeFile") {
     assert.equal(wrapped.edit.path, "src/other.ts");
   }
+}
+
+// Fence-free full-file blocks, for chat apps that strip Markdown code fences.
+{
+  const { edit } = firstEdit(`=== FILE: src/app.ts ===
+const a = 1;
+const b = 2;
+=== END FILE ===`);
+
+  assert.equal(edit.kind, "writeFile");
+
+  if (edit.kind === "writeFile") {
+    assert.equal(edit.path, "src/app.ts");
+    assert.equal(edit.content, "const a = 1;\nconst b = 2;\n");
+  }
+}
+
+// Code fences inside a fence-free block are file content, not delimiters.
+{
+  const { edit } = firstEdit(`=== FILE: README.md ===
+# Example
+
+\`\`\`ts
+const a = 1;
+\`\`\`
+=== END FILE ===`);
+
+  assert.equal(edit.kind, "writeFile");
+
+  if (edit.kind === "writeFile") {
+    assert.ok(edit.content.includes("```ts"));
+    assert.ok(edit.content.endsWith("\n"));
+  }
+}
+
+// A `=== FILE: ... ===` line without an END marker is still just a path marker
+// for a following SEARCH/REPLACE or diff block.
+{
+  const { edit } = firstEdit(`=== FILE: src/app.ts ===
+<<<<<<< SEARCH
+a
+=======
+b
+>>>>>>> REPLACE`);
+
+  assert.equal(edit.kind, "searchReplace");
+
+  if (edit.kind === "searchReplace") {
+    assert.equal(edit.path, "src/app.ts");
+  }
+}
+
+// An unclosed fence is reported instead of silently disappearing. This is the
+// common "truncated reply" failure for the last block.
+{
+  const parsed = parsePatchDocument(`### File: src/app.ts
+\`\`\`ts
+const a = 1;`);
+
+  assert.equal(parsed.edits.length, 0);
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("unclosed")));
+}
+
+// A complete first file still applies while an unclosed second block is
+// reported, matching the common mixed full-file + truncated-diff case.
+{
+  const parsed = parsePatchDocument(`### File: src/a.ts
+\`\`\`ts
+const a = 1;
+\`\`\`
+
+### File: src/b.ts
+\`\`\`diff
+--- a/src/b.ts
++++ b/src/b.ts
+@@ -1 +1 @@
+-a
++b`);
+
+  assert.equal(parsed.edits.length, 1);
+  assert.equal(parsed.edits[0].kind, "writeFile");
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("unclosed")));
+}
+
+// Delete-file syntaxes: marker, delete fence, and wrapped marker.
+{
+  const marker = firstEdit("### Delete File: src/old.ts").edit;
+
+  assert.equal(marker.kind, "deleteFile");
+
+  if (marker.kind === "deleteFile") {
+    assert.equal(marker.path, "src/old.ts");
+  }
+
+  const fence = firstEdit(`### File: src/old.ts
+\`\`\`delete
+\`\`\``).edit;
+
+  assert.equal(fence.kind, "deleteFile");
+
+  const wrapped = parsePatchDocument(`\`\`\`\`markdown
+### Delete File: src/old.ts
+\`\`\`\``);
+
+  assert.equal(wrapped.edits.length, 1);
+  assert.equal(wrapped.edits[0].kind, "deleteFile");
 }
 
 // A generic fenced code block with no path is ignored.
@@ -439,6 +837,62 @@ b
   const parsed = parsePatchDocument("I would change line 4 to return 42.");
 
   assert.equal(parsed.edits.length, 0);
+}
+
+// Full-file guard: placeholders and drastic shrink trigger, ordinary
+// refactors do not.
+{
+  assert.equal(countFileLines("a\nb\n"), 2);
+  assert.equal(countFileLines(""), 0);
+
+  const clean = analyzeFullFileReplacement(undefined, "a\nb\n");
+
+  assert.equal(clean.reasons.length, 0);
+
+  const placeholder = analyzeFullFileReplacement(
+    "const a = 1;\nconst b = 2;\n",
+    "// ...\nconst a = 1;\n",
+  );
+
+  assert.ok(placeholder.reasons.some((reason) => reason.includes("placeholder")));
+
+  const echoedPrompt = analyzeFullFileReplacement(
+    "const a = 1;\n",
+    "<the complete new contents of the file>\n",
+  );
+
+  assert.ok(echoedPrompt.reasons.some((reason) => reason.includes("placeholder")));
+
+  const oldFile = Array.from({ length: 100 }, (_, index) => `line ${index}`).join("\n");
+  const truncated = analyzeFullFileReplacement(oldFile, "line 0\nline 1\n");
+
+  assert.ok(truncated.reasons.some((reason) => reason.includes("replaces 100 lines")));
+
+  const refactor = analyzeFullFileReplacement(
+    oldFile,
+    Array.from({ length: 40 }, (_, index) => `new ${index}`).join("\n"),
+  );
+
+  assert.equal(refactor.reasons.length, 0);
+}
+
+// Reply-format presets generate the right instructions and reject unknown
+// settings values.
+{
+  assert.ok(buildPatchPrompt("full").includes("complete replacement"));
+  assert.ok(buildPatchPrompt("wrapped").includes("````markdown"));
+  assert.ok(buildPatchPrompt("wrapped").includes("```diff"));
+  assert.ok(buildPatchPrompt("wrapped").includes("three-backtick fences"));
+  assert.ok(buildPatchPrompt("wrapped").includes("more than a few changes"));
+  assert.ok(buildPatchPrompt("nofence").includes("=== FILE:"));
+  assert.ok(buildPatchPrompt("nofence").includes("=== END FILE ==="));
+  assert.ok(buildPatchPrompt("diff").includes("unified diff"));
+  assert.ok(buildPatchPrompt("search").includes("<<<<<<< SEARCH"));
+  assert.ok(buildPatchPrompt("compact").includes("complete replacement files only"));
+  assert.equal(DEFAULT_REPLY_FORMAT, "wrapped");
+  assert.equal(normalizeReplyFormat("nope"), "wrapped");
+  assert.equal(normalizeReplyFormat("diff"), "diff");
+  assert.equal(normalizeReplyFormat("wrapped"), "wrapped");
 }
 
 console.log("patch sanity checks passed.");

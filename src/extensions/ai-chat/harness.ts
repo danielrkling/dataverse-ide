@@ -15,7 +15,8 @@ import {
 } from "@tanstack/ai-compaction";
 import { openaiCompatibleText } from "@tanstack/ai-openai/compatible";
 
-import { createProxyFetch, isAzureEndpoint, type OpenAiToolCall } from "./client.js";
+import { isAzureEndpoint, type OpenAiToolCall } from "./client.js";
+import { createProxyFetch } from "../proxy/fetch.js";
 import { MAX_INPUT_TOKENS } from "./settings.js";
 import { WORKSPACE_TOOL_PROMPT, type ToolResult } from "./tools.js";
 import { createUsageGuard } from "./usage.js";

@@ -42,9 +42,13 @@ workspace scanning tools.
 
 From the Dataverse shell, the common flows are available directly: `git status`,
 `git add .`, `git commit -m "message"`, `git log`, `git branch`, `git switch <branch>`,
-`git fetch`, `git pull` and `git push`.
+`git merge <branch>`, `git merge --abort`, `git stash`, `git stash pop`, `git fetch`,
+`git pull` and `git push`.
 
-The Source Control view shows the working tree; the same operations are available from the
+The Source Control view follows the standard VS Code layout: **Merge Changes**, **Staged
+Changes**, **Changes**, then **Untracked Changes**. Empty groups are hidden and file counts
+are unique per path. Untracked files can be mixed into Changes, kept in their own group, or
+hidden with `dataverseIde.git.untrackedChanges`. The same operations are available from the
 command palette.
 
 ## Commands
@@ -62,6 +66,11 @@ command palette.
 | `Git: Discard Changes` / `Discard All Changes`              | Throws away working-tree edits.                                |
 | `Git: Open Changes`                                         | Opens the diff for a file.                                     |
 | `Git: Create Branch` / `Switch Branch` / `Delete Branch`    | Branch management.                                             |
+| `Git: Merge Branch into Current…`                           | Fast-forwards or creates a merge commit; leaves conflicts in the working tree. |
+| `Git: Abort Merge`                                          | Restores the branch and discards an in-progress merge.          |
+| `Git: Stash Changes…` / `Apply Stash…` / `Pop Stash…` / `Drop Stash…` | Shelve tracked changes and restore them later.          |
+| `Git: Accept Current Change` / `Accept Incoming Change`     | Resolve a conflicted file from the Merge Changes group.        |
+| `Git: Mark Conflict Resolved`                               | Stage the edited file and remove it from Merge Changes.        |
 | `Git: Show Commit History`                                  | Repository history; check out or reset the branch to a commit. |
 | `Git: Show File History (Timeline)`                         | Per-file history; open a revision or restore a file from a commit. |
 | `Git: Reset Branch to Commit…`                              | Moves the current branch to a commit and discards tracked changes. |
@@ -77,17 +86,63 @@ command palette.
 | ----------------------------------- | ------- | ---------------------------------------------------------------------------------------------- |
 | `dataverseIde.git.authorName`       | `""`    | Commit author name. Set it with the email to skip the author prompt.                           |
 | `dataverseIde.git.authorEmail`      | `""`    | Commit author email.                                                                           |
+| `dataverseIde.git.untrackedChanges` | `mixed` | `mixed` shows untracked files in Changes, `separate` adds an Untracked Changes group, `hidden` removes them from Source Control. |
 | `dataverseIde.git.autoFetchMinutes` | `0`     | Fetch from the configured remote every N minutes while the workspace is open. `0` disables it. |
 | `dataverseIde.git.metadataDirectoryName` | `.git` | Directory used for Git metadata. Use a non-reserved name such as `_git` if the browser blocks writes to `.git`. Changing this does not move an existing repository; rename the directory to migrate. |
 
 `Dataverse: Load User Identity` fills the author settings with the signed-in Dataverse user,
 so commits and web resource metadata agree.
 
+## Proxying Git traffic
+
+Git uses the shared pass-through proxy when **`dataverseIde.proxy.proxyUrl`** is set **and**
+**`dataverseIde.proxy.useForGit`** is enabled. This is the same endpoint AI chat uses,
+configured from the **Dataverse IDE Proxy** extension. Clone, fetch, pull, push and
+`Git: Sync` are tunnelled through it, including the smart HTTP protocol and remote credentials.
+
+The proxy must forward arbitrary HTTP methods, headers, and request bodies to the target URL
+and return the upstream response. Text pkt-line bodies are sent as UTF-8; binary push pack
+files add `bodyEncoding: "base64"`. See the Proxy extension README for the envelope. Leave the
+setting empty or disabling `useForGit` to talk to remotes directly. If no proxy URL is
+configured, the old `dataverseIde.ai-chat.proxyUrl` value is used as a fallback.
+
+## How merging behaves
+
+`Git: Merge Branch into Current…` merges a local branch into the checked-out branch. It
+fast-forwards when possible, otherwise it creates a merge commit. The commit author comes
+from `dataverseIde.git.authorName`/`authorEmail` (or the usual prompt).
+
+When files conflict, the merge stops with conflict markers in the working tree and a
+`Merging` item in the SCM status bar. Conflicted files move into a **Merge Changes** group,
+where each file offers **Accept Current Change**, **Accept Incoming Change**, and **Mark
+Conflict Resolved**; the normal diff view is available too. After resolving, stage the file
+and commit — the commit is recorded with both parents, so it is a real merge commit. Use
+`Git: Abort Merge` (or `git merge --abort` in the Shell) to discard the merge and restore
+the branch.
+
+`Git: Pull` and `Git: Sync` try a fast-forward first and fall back to a merge when the
+branch has diverged. If that merge conflicts, sync stops before pushing so the conflicts can
+be resolved.
+
+## How stashing behaves
+
+`Git: Stash Changes…` shelves tracked staged and unstaged changes (untracked files are left
+alone) and restores the branch to a clean working tree, so you can switch branches without
+committing. `Apply Stash…` restores a stash and keeps it; `Pop Stash…` restores and removes
+it; `Drop Stash…` removes it without applying. Stash operations require a clean working tree
+when applying, and the configured author is written to the repository config so
+isomorphic-git can create stash commits.
+
+isomorphic-git updates branch refs but not the index or working tree, so the extension
+explicitly checks the branch out again after a branch creation, fast-forward or merge
+commit. This keeps the files on disk in sync with the new HEAD.
+
 ## How sync behaves
 
-`Git: Sync` first tries a fast-forward pull and then pushes. If the branch has diverged, the
-pull is skipped (the reason is logged) and the push may be rejected by the remote. In that
-case, pull/rebase explicitly, resolve the conflict, and commit before syncing again.
+`Git: Sync` pulls (fast-forward or merge) and then pushes. If the pull produces merge
+conflicts, sync stops before pushing; resolve the conflicts, stage the files, commit, then
+sync again. If the remote branch does not exist yet (first push), the pull is skipped and
+the push publishes the branch.
 
 ## Recipes
 
@@ -117,6 +172,10 @@ untracked files.
 | `Git remote credentials are not configured for this workspace type.` | Sync/push/pull needs the local folder handle and credential store.                                                                                           |
 | Authentication failed                                                | The token is expired or lacks repository scope. Forget the credentials and retry with a new PAT. GitHub: `x-access-token` as the username; GitLab: `oauth2`. |
 | Push rejected (non-fast-forward)                                     | The branch diverged. Pull/rebase, resolve conflicts, then push.                                                                                              |
+| Merge reports conflicts                                              | Edit the marked files, stage them, and commit. Use `Git: Abort Merge` to start over.                                                                          |
+| Merge says `MergeNotSupportedError`                                  | The branches have multiple merge bases; isomorphic-git does not implement the recursive strategy yet. Rebase or merge the intermediate branch first.           |
+| Pull produced conflicts                                              | Resolve the files in **Merge Changes**, stage them, and commit. Sync stops until the merge is finished or aborted.                                              |
+| `There are no tracked changes to stash.`                             | Stash only covers tracked files. Commit, stage, or discard untracked files separately.                                                                        |
 | `Add a remote before pulling/pushing.`                               | Run `Git: Add Remote` first.                                                                                                                                 |
 | Clone ends up mixed with existing files                              | Clone targets the current workspace folder. Use an empty folder for a clean clone.                                                                           |
 
@@ -125,5 +184,7 @@ untracked files.
 - HTTPS only — no SSH remotes, no credential helpers, no Git hooks, and no desktop Git
   binary.
 - Clones use depth 50 by default, so older history is not available in the IDE.
+- Stash covers tracked files only; untracked files stay in the working tree.
+- Pull uses a fast-forward or merge; rebase-based pulls are not available in isomorphic-git.
 - Large repositories are read and written through the File System Access API, so operations
   are slower than a native Git client.

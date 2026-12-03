@@ -30,6 +30,8 @@ import { markPlaceholder } from "./placeholders.js";
 import { registerExtensionIcon, withExtensionIcon } from "./icons.js";
 import { extensionReadmes } from "./readmes.js";
 import { EXTENSION_README_PATH, registerExtensionReadme } from "./shared/readme.js";
+import { createProxiedFetch } from "./proxy/service.js";
+import { isProxyConfigured, readProxySettings } from "./proxy/settings.js";
 import { saveAllBeforeReload } from "../workspace/saveAll.js";
 
 /*
@@ -41,6 +43,7 @@ import { saveAllBeforeReload } from "../workspace/saveAll.js";
  * `default` as an IdeExtension, then add a line here.
  */
 export const extensionModules: Record<string, () => Promise<{ default: IdeExtension }>> = {
+  proxy: () => import("./proxy/extension.js"),
   git: () => import("./git/extension.js"),
   dataverse: () => import("./dataverse/extension.js"),
   esbuild: () => import("./esbuild/extension.js"),
@@ -52,6 +55,7 @@ export const extensionModules: Record<string, () => Promise<{ default: IdeExtens
   tailwind: () => import("./tailwind/extension.js"),
   flatten: () => import("./flatten/extension.js"),
   patch: () => import("./patch/extension.js"),
+  bridge: () => import("./bridge/extension.js"),
   welcome: () => import("./welcome/extension.js"),
   markdown: () => import("./markdown/extension.js"),
   "ai-chat": () => import("./ai-chat/extension.js"),
@@ -72,6 +76,13 @@ export type ExtensionManifestIdentity = {
 };
 
 export const extensionManifests: Record<string, ExtensionManifestIdentity> = {
+  proxy: {
+    publisher: "dataverse-ide",
+    name: "dataverse-ide-proxy",
+    displayName: "Dataverse IDE Proxy",
+    description:
+      "Pass-through HTTP proxy for AI chat, Git, and other extensions (Power Automate, Azure Functions, and similar endpoints).",
+  },
   git: {
     publisher: "dataverse",
     name: "dataverse-git",
@@ -137,6 +148,13 @@ export const extensionManifests: Record<string, ExtensionManifestIdentity> = {
     name: "dataverse-ide-patch",
     displayName: "Dataverse IDE Patch",
     description: "Apply targeted edits pasted from an external chat to workspace files.",
+  },
+  bridge: {
+    publisher: "dataverse-ide",
+    name: "dataverse-ide-bridge",
+    displayName: "Dataverse IDE Chat Bridge",
+    description:
+      "Smart-paste routing for external-chat patches and READ requests, plus combined instructions.",
   },
   welcome: {
     publisher: "dataverse-ide",
@@ -328,13 +346,23 @@ export type ActivateExtensionsOptions = {
   workspaceDirectoryHandle?: FileSystemDirectoryHandle;
 };
 
-function createHttpProxy(): IdeExtensionHttp {
+function createHttpProxy(
+  vscode: typeof vscodeType,
+  workspaceRootUri: vscodeType.Uri,
+): IdeExtensionHttp {
   /*
-   * Placeholder for the shared auth-aware fetch service. For now this is a
-   * plain pass-through; Dataverse token injection lands with the http
-   * service work.
+   * ExtensionHost fetch facade. Auth injection can land here later; for now
+   * it optionally routes cross-origin requests through the shared proxy.
    */
-  return (input, init) => fetch(input, init);
+  return (input, init) => {
+    const { proxyUrl, useForExtensions } = readProxySettings(vscode, workspaceRootUri);
+
+    if (!useForExtensions || !isProxyConfigured(proxyUrl)) {
+      return fetch(input, init);
+    }
+
+    return createProxiedFetch(proxyUrl)(input, init);
+  };
 }
 
 /*
@@ -474,7 +502,7 @@ export async function activateExtensions(
         workspaceDirectoryHandle: options.workspaceDirectoryHandle,
         outputChannel,
         secrets: await createSecretStore(id),
-        http: createHttpProxy(),
+        http: createHttpProxy(options.vscode, options.workspaceRootUri),
       };
 
       const disposable = await module.default.activate(context);

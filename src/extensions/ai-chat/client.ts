@@ -5,8 +5,15 @@
  * configured endpoint with fetch(). Endpoints must therefore allow CORS for
  * the app's origin. Most major providers and gateways now do; certain Azure
  * OpenAI configurations and self-hosted servers may not until CORS is
- * enabled. A CORS-enabled proxy can be used instead by changing the base URL.
+ * enabled. A CORS-enabled pass-through proxy (configured in the shared proxy
+ * extension) can be used instead.
  */
+
+import { createProxyFetch } from "../proxy/fetch.js";
+import { errorMessageFor, proxyRequest, unwrapProxyPayload } from "../proxy/service.js";
+
+/* Re-exported for callers that used the proxy before it moved to its own extension. */
+export { createProxyFetch };
 
 export type OpenAiChatRole = "system" | "user" | "assistant";
 
@@ -161,60 +168,6 @@ function requestHeaders(options: RequestTarget, accept: string): Record<string, 
   return headers;
 }
 
-/*
- * Optional pass-through proxy (for example a Power Automate HTTP flow). The
- * envelope matches the flow contract used by the standalone agent script:
- *
- *   { url, method, headers, body }
- *
- * Browser-controlled headers are removed before forwarding.
- */
-async function fetchUpstream(
-  url: string,
-  init: RequestInit,
-  proxyUrl: string | undefined,
-): Promise<Response> {
-  const trimmedProxy = proxyUrl?.trim() ?? "";
-
-  if (trimmedProxy.length === 0) {
-    return fetch(url, init);
-  }
-
-  const headers = new Headers(init.headers);
-
-  for (const name of [
-    "host",
-    "content-length",
-    "origin",
-    "referer",
-    "connection",
-    "accept-encoding",
-  ]) {
-    headers.delete(name);
-  }
-
-  const body =
-    init.method === "GET" || init.method === "HEAD" || init.body == null
-      ? ""
-      : typeof init.body === "string"
-        ? init.body
-        : String(init.body);
-
-  return fetch(trimmedProxy, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      url,
-      method: init.method ?? "POST",
-      headers: Object.fromEntries(headers.entries()),
-      body,
-    }),
-    signal: init.signal,
-  });
-}
-
 function deltaText(payload: unknown): string {
   if (typeof payload !== "object" || payload == null) {
     return "";
@@ -274,37 +227,6 @@ function deltaText(payload: unknown): string {
   return "";
 }
 
-function errorMessageFor(status: number, body: string): string {
-  const trimmed = body.trim();
-
-  if (trimmed.length === 0) {
-    return `The model endpoint returned HTTP ${status}.`;
-  }
-
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      error?: { message?: unknown } | string;
-      message?: unknown;
-    };
-
-    if (typeof parsed.error === "string") {
-      return parsed.error;
-    }
-
-    if (typeof parsed.error?.message === "string") {
-      return parsed.error.message;
-    }
-
-    if (typeof parsed.message === "string") {
-      return parsed.message;
-    }
-  } catch {
-    // Not JSON; use the raw body below.
-  }
-
-  return trimmed.length > 1000 ? `${trimmed.slice(0, 1000)}…` : trimmed;
-}
-
 function responseChoices(payload: unknown): unknown[] {
   if (typeof payload !== "object" || payload == null) {
     return [];
@@ -313,244 +235,6 @@ function responseChoices(payload: unknown): unknown[] {
   const choices = (payload as { choices?: unknown }).choices;
 
   return Array.isArray(choices) ? choices : [];
-}
-
-/*
- * Some proxy flows return the upstream response as { status, headers, body }
- * instead of passing it through untouched. Accept both shapes.
- */
-function unwrapProxyPayload(payload: unknown): unknown {
-  if (payload == null || typeof payload !== "object" || "choices" in payload) {
-    return payload;
-  }
-
-  const wrapper = payload as { status?: unknown; statusCode?: unknown; body?: unknown };
-  const status =
-    typeof wrapper.status === "number"
-      ? wrapper.status
-      : typeof wrapper.statusCode === "number"
-        ? wrapper.statusCode
-        : undefined;
-
-  if (status !== undefined && "body" in wrapper) {
-    const bodyText = typeof wrapper.body === "string" ? wrapper.body : JSON.stringify(wrapper.body);
-
-    if (status >= 400) {
-      throw new Error(errorMessageFor(status, bodyText));
-    }
-
-    if (typeof wrapper.body === "string") {
-      try {
-        return JSON.parse(wrapper.body);
-      } catch {
-        return wrapper.body;
-      }
-    }
-
-    return wrapper.body;
-  }
-
-  return payload;
-}
-
-/*
- * Wrap a pass-through proxy (Power Automate, an Azure Function, ...) as a
- * standard fetch implementation for the TanStack AI adapter. The proxy
- * contract is the same { url, method, headers, body } envelope used above.
- */
-export function createProxyFetch(proxyUrl: string): typeof fetch {
-  const trimmed = proxyUrl.trim();
-
-  return async (input, init = {}) => {
-    const url =
-      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-
-    /*
-     * Power Automate requires a non-streaming upstream request. The AI adapter
-     * still asks for `stream: true`; strip it here and synthesize SSE from the
-     * returned completion below.
-     */
-    let wantsStream = false;
-    let forwardedInit = init;
-
-    if (typeof init.body === "string" && init.body.trim().length > 0) {
-      try {
-        const parsed = JSON.parse(init.body) as Record<string, unknown>;
-
-        if (parsed.stream === true) {
-          wantsStream = true;
-          parsed.stream = false;
-          delete parsed.stream_options;
-          forwardedInit = { ...init, body: JSON.stringify(parsed) };
-        }
-      } catch {
-        // Not JSON; forward unchanged.
-      }
-    }
-
-    const response = await fetchUpstream(url, forwardedInit, trimmed);
-    const contentType = response.headers.get("content-type") ?? "";
-
-    if (contentType.includes("text/event-stream")) {
-      return response;
-    }
-
-    const text = await response.text();
-
-    if (!response.ok) {
-      throw new Error(errorMessageFor(response.status, text));
-    }
-
-    if (text.trim().length === 0) {
-      return new Response("", { status: 200, headers: { "content-type": "application/json" } });
-    }
-
-    let payload: unknown;
-
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      return new Response(text, {
-        status: response.status,
-        headers: { "content-type": contentType || "text/plain" },
-      });
-    }
-
-    const unwrapped = unwrapProxyPayload(payload);
-
-    if (wantsStream) {
-      const sse =
-        typeof unwrapped === "string" && unwrapped.includes("data:")
-          ? unwrapped
-          : completionToSse(unwrapped);
-
-      if (sse != null) {
-        return new Response(sse, {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        });
-      }
-    }
-
-    const body =
-      unwrapped == null
-        ? ""
-        : typeof unwrapped === "string"
-          ? unwrapped
-          : JSON.stringify(unwrapped);
-
-    return new Response(body, {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-}
-
-/*
- * Convert a non-streaming OpenAI chat completion into the SSE chunks a
- * streaming adapter expects. This keeps proxy mode on the same TanStack AI
- * code path while still supporting hosts that cannot stream.
- */
-function completionToSse(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload == null) {
-    return undefined;
-  }
-
-  const record = payload as {
-    id?: unknown;
-    created?: unknown;
-    model?: unknown;
-    choices?: unknown;
-    usage?: unknown;
-  };
-
-  if (!Array.isArray(record.choices) || record.choices.length === 0) {
-    return undefined;
-  }
-
-  const choice = record.choices[0] as {
-    message?: unknown;
-    delta?: unknown;
-    finish_reason?: unknown;
-  };
-  const message =
-    typeof choice.message === "object" && choice.message != null
-      ? (choice.message as {
-          role?: unknown;
-          content?: unknown;
-          tool_calls?: unknown;
-        })
-      : undefined;
-
-  if (message == null) {
-    if (choice.delta != null) {
-      return `data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`;
-    }
-
-    return undefined;
-  }
-
-  const text =
-    typeof message.content === "string"
-      ? message.content
-      : Array.isArray(message.content)
-        ? message.content
-            .map((part) => {
-              if (typeof part === "string") {
-                return part;
-              }
-
-              if (typeof part === "object" && part != null) {
-                const value = (part as { text?: unknown }).text;
-
-                return typeof value === "string" ? value : "";
-              }
-
-              return "";
-            })
-            .join("")
-        : "";
-
-  const base = {
-    id: typeof record.id === "string" ? record.id : "proxy-completion",
-    object: "chat.completion.chunk",
-    created: typeof record.created === "number" ? record.created : Date.now(),
-    model: typeof record.model === "string" ? record.model : "",
-  };
-  const delta: Record<string, unknown> = {
-    role: typeof message.role === "string" ? message.role : "assistant",
-  };
-
-  if (text.length > 0) {
-    delta.content = text;
-  }
-
-  if (Array.isArray(message.tool_calls)) {
-    delta.tool_calls = message.tool_calls.map((call, index) =>
-      typeof call === "object" && call != null
-        ? { ...(call as Record<string, unknown>), index }
-        : { index },
-    );
-  }
-
-  return [
-    `data: ${JSON.stringify({
-      ...base,
-      choices: [{ index: 0, delta, finish_reason: null }],
-    })}\n\n`,
-    `data: ${JSON.stringify({
-      ...base,
-      choices: [
-        {
-          index: 0,
-          delta: {},
-          finish_reason: typeof choice.finish_reason === "string" ? choice.finish_reason : "stop",
-        },
-      ],
-      ...(record.usage != null ? { usage: record.usage } : {}),
-    })}\n\n`,
-    "data: [DONE]\n\n",
-  ].join("");
 }
 
 async function readResponsePayload(response: Response): Promise<unknown> {
@@ -600,16 +284,12 @@ export async function createChatCompletion(
   let response: Response;
 
   try {
-    response = await fetchUpstream(
-      url,
-      {
-        method: "POST",
-        headers: requestHeaders(options, "application/json"),
-        body: JSON.stringify(body),
-        signal: options.signal,
-      },
-      options.proxyUrl,
-    );
+    response = await proxyRequest(options.proxyUrl ?? "", url, {
+      method: "POST",
+      headers: requestHeaders(options, "application/json"),
+      body: JSON.stringify(body),
+      signal: options.signal,
+    });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
