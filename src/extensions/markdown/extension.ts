@@ -176,11 +176,64 @@ async function inlineLocalImages(
   );
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (character) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[character] ?? character,
+  );
+}
+
+function renderDiffCode(text: string): string {
+  const lines = text.split("\n").map((line) => {
+    const trimmed = line.trimStart();
+    const className = trimmed.startsWith("+")
+      ? "diff-add"
+      : trimmed.startsWith("-")
+        ? "diff-remove"
+        : trimmed.startsWith("~")
+          ? "diff-update"
+          : trimmed.startsWith("!")
+            ? "diff-conflict"
+            : trimmed.startsWith("=")
+              ? "diff-skip"
+              : undefined;
+
+    return className == null
+      ? escapeHtml(line)
+      : `<span class="${className}">${escapeHtml(line)}</span>`;
+  });
+
+  return `<pre class="diff-block"><code class="language-diff">${lines.join("\n")}</code></pre>`;
+}
+
+function createMarkdownRenderer() {
+  const renderer = new marked.Renderer();
+  const defaultCode = renderer.code.bind(renderer);
+
+  renderer.code = (token) => {
+    if ((token.lang ?? "").toLowerCase().startsWith("diff")) {
+      return renderDiffCode(token.text);
+    }
+
+    return defaultCode(token);
+  };
+
+  return renderer;
+}
+
 async function renderMarkdownHtml(text: string, documentUri: vscodeType.Uri): Promise<string> {
   const rendered = String(
     await marked.parse(text, {
       async: true,
       gfm: true,
+      renderer: createMarkdownRenderer(),
     }),
   );
 
@@ -301,6 +354,30 @@ pre code {
   padding: 0;
   background: transparent;
   font-size: 0.9em;
+}
+
+pre.diff-block {
+  background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.17));
+}
+
+.diff-add {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.diff-remove {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39);
+}
+
+.diff-update {
+  color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
+}
+
+.diff-conflict {
+  color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.diff-skip {
+  color: var(--vscode-descriptionForeground);
 }
 
 blockquote {

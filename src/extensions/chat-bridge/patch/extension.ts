@@ -2,7 +2,7 @@ import type * as vscodeType from "vscode";
 
 import { createTwoFilesPatch, diffLines } from "diff";
 
-import { contributeExtensionManifest } from "../api.js";
+import { contributeExtensionManifest } from "../../api.js";
 
 import { applyEditsToText, type ApplyOptions } from "./apply.js";
 
@@ -16,17 +16,20 @@ import {
 } from "./parse.js";
 
 import {
-  buildPatchPrompt,
   DEFAULT_REPLY_FORMAT,
   normalizeReplyFormat,
   PATCH_REPLY_FORMATS,
   type PatchReplyFormat,
 } from "./prompt.js";
 
-import { ensureWorkspaceDirectory } from "../../workspace/workspaceFs.js";
-import { openDB } from "../../util/db.js";
+import { buildBridgeInstructions } from "../bridge/instructions.js";
 
-import type { ExtensionContext, IdeExtension } from "../api.js";
+import { ensureWorkspaceDirectory } from "../../../workspace/workspaceFs.js";
+import { openDB } from "../../../util/db.js";
+
+import { forgetKnownFile, hasExternalChange, recordKnownFile } from "../freshness.js";
+
+import type { ExtensionContext, IdeExtension } from "../../api.js";
 
 /*
  * Patch extension: the inbound half of the external-chat workflow.
@@ -47,13 +50,12 @@ const SETTING_SAVE_AFTER_APPLY = "saveAfterApply";
 const SETTING_REPLY_FORMAT = "replyFormat";
 const SETTING_GUARD_FULL_FILES = "guardFullFiles";
 const SETTING_GUARD_SHRINK_PERCENT = "guardShrinkPercent";
+const SETTING_EXTERNAL_CHANGE_GUARD = "externalChangeGuard";
 
 const COMMAND_APPLY_CLIPBOARD = "dataverseIde.patch.applyClipboard";
 const COMMAND_APPLY_SELECTED = "dataverseIde.patch.applySelected";
 const COMMAND_APPLY_EDITOR = "dataverseIde.patch.applyEditor";
 const COMMAND_PREVIEW_CLIPBOARD = "dataverseIde.patch.previewClipboard";
-const COMMAND_COPY_PROMPT = "dataverseIde.patch.copyPrompt";
-const COMMAND_CHOOSE_FORMAT = "dataverseIde.patch.chooseFormat";
 const COMMAND_COPY_REPORT = "dataverseIde.patch.copyReport";
 const COMMAND_UNDO = "dataverseIde.patch.undo";
 const COMMAND_REDO = "dataverseIde.patch.redo";
@@ -67,12 +69,6 @@ const MAX_PREVIEW_DIFF_LINES = 600;
 const PATCH_HISTORY_DB = "dataverse-ide-patch";
 const PATCH_HISTORY_STORE = "history";
 
-/*
- * The configuration update is asynchronous and can be rejected in a read-only
- * workspace. Keep the chosen preset for the running session regardless.
- */
-let replyFormatOverride: PatchReplyFormat | undefined;
-
 type PatchConfiguration = {
   confirmApply: boolean;
   fuzzyMatch: boolean;
@@ -82,6 +78,7 @@ type PatchConfiguration = {
   replyFormat: PatchReplyFormat;
   guardFullFiles: boolean;
   guardShrinkPercent: number;
+  externalChangeGuard: boolean;
 };
 
 type AppliedFile = {
@@ -117,11 +114,12 @@ function readConfiguration(vscode: typeof vscodeType, rootUri: vscodeType.Uri): 
     allowAmbiguous: config.get<boolean>(SETTING_ALLOW_AMBIGUOUS, false),
     stripLineNumbers: config.get<boolean>(SETTING_STRIP_LINE_NUMBERS, true),
     saveAfterApply: config.get<boolean>(SETTING_SAVE_AFTER_APPLY, true),
-    replyFormat:
-      replyFormatOverride ??
-      normalizeReplyFormat(config.get<unknown>(SETTING_REPLY_FORMAT, DEFAULT_REPLY_FORMAT)),
+    replyFormat: normalizeReplyFormat(
+      config.get<unknown>(SETTING_REPLY_FORMAT, DEFAULT_REPLY_FORMAT),
+    ),
     guardFullFiles: config.get<boolean>(SETTING_GUARD_FULL_FILES, true),
     guardShrinkPercent: config.get<number>(SETTING_GUARD_SHRINK_PERCENT, 20),
+    externalChangeGuard: config.get<boolean>(SETTING_EXTERNAL_CHANGE_GUARD, false),
   };
 }
 
@@ -389,6 +387,18 @@ async function buildApplyPlan(
       continue;
     }
 
+    if (
+      configuration.externalChangeGuard &&
+      before != null &&
+      hasExternalChange(resolved.path, before)
+    ) {
+      plan.warnings.push({
+        message:
+          `${resolved.path} changed outside Chat Bridge since it was last fully read or applied; ` +
+          "the chat may be working from an older version.",
+      });
+    }
+
     const isDelete = deletes > 0;
 
     if (isDelete) {
@@ -545,6 +555,7 @@ async function commitApplyPlan(
     for (const file of modified) {
       outcome.applied.push(file);
       outcome.replacements += file.replacements;
+      recordKnownFile(file.path, file.after ?? "");
     }
   }
 
@@ -555,6 +566,7 @@ async function commitApplyPlan(
 
       outcome.applied.push(file);
       outcome.replacements += file.replacements;
+      recordKnownFile(file.path, file.after ?? "");
     } catch (error) {
       outcome.failures.push({
         path: file.path,
@@ -571,6 +583,7 @@ async function commitApplyPlan(
 
       outcome.applied.push(file);
       outcome.replacements += file.replacements;
+      forgetKnownFile(file.path);
     } catch (error) {
       outcome.failures.push({
         path: file.path,
@@ -674,7 +687,7 @@ async function confirmGuardedFiles(
   }
 
   const choice = await vscode.window.showWarningMessage(
-    "Chat Patch: full-file safety check\n\n" +
+    "Chat Bridge: full-file safety check\n\n" +
       formatGuardFindings(findings) +
       "\n\nThese are complete-file replacements. Apply them anyway?",
     { modal: true },
@@ -791,8 +804,8 @@ function buildPreviewDocument(plan: ApplyPlan, findings: GuardFinding[]): string
   lines.push(
     "## Next",
     "",
-    "- Apply everything: `Chat Patch: Apply from Clipboard`.",
-    "- Apply a subset: `Chat Patch: Apply Selected Files from Clipboard`.",
+    "- Apply everything: `Chat Bridge: Apply from Clipboard`.",
+    "- Apply a subset: `Chat Bridge: Apply Selected Files from Clipboard`.",
   );
 
   return `${lines.join("\n")}\n`;
@@ -842,7 +855,7 @@ async function selectPlannedFiles(
 
   const picked = await vscode.window.showQuickPick(items, {
     canPickMany: true,
-    title: "Chat Patch: choose files to apply",
+    title: "Chat Bridge: choose files to apply",
     placeHolder: "Uncheck any file you do not want to write.",
   });
 
@@ -911,7 +924,7 @@ function formatReport(outcome: ApplyOutcome): string {
       "",
       "No block was applied. Ask the chat to resend the change as complete files (or a " +
         "unified diff for files too large to reproduce), or run " +
-        "`Chat Patch: Copy Chat Instructions` and paste the instructions before asking again.",
+        "`Chat Bridge: Copy Chat Instructions` and paste the instructions before asking again.",
     );
   }
 
@@ -981,7 +994,7 @@ async function restoreAppliedFiles(
       applied = await vscode.workspace.applyEdit(edit);
     } catch (error) {
       void vscode.window.showErrorMessage(
-        `Chat Patch: could not restore files: ${
+        `Chat Bridge: could not restore files: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -991,7 +1004,7 @@ async function restoreAppliedFiles(
 
     if (!applied) {
       void vscode.window.showErrorMessage(
-        "Chat Patch: the workspace rejected the restore edit. No files were changed.",
+        "Chat Bridge: the workspace rejected the restore edit. No files were changed.",
       );
 
       return false;
@@ -1012,7 +1025,7 @@ async function restoreAppliedFiles(
       await vscode.workspace.fs.writeFile(file.uri, new TextEncoder().encode(content));
     } catch (error) {
       void vscode.window.showErrorMessage(
-        `Chat Patch: could not restore ${file.path}: ${
+        `Chat Bridge: could not restore ${file.path}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -1030,12 +1043,22 @@ async function restoreAppliedFiles(
       }
 
       void vscode.window.showErrorMessage(
-        `Chat Patch: could not remove ${file.path}: ${
+        `Chat Bridge: could not remove ${file.path}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
 
       return false;
+    }
+  }
+
+  for (const file of files) {
+    const content = target === "before" ? file.before : file.after;
+
+    if (content === undefined) {
+      forgetKnownFile(file.path);
+    } else {
+      recordKnownFile(file.path, content);
     }
   }
 
@@ -1142,10 +1165,154 @@ function formatHistoryDocument(history: AppliedBatch[], redo: AppliedBatch[]): s
   return `${lines.join("\n")}\n`;
 }
 
+export const MANIFEST = {
+  id: "patch",
+  displayName: "Dataverse IDE Patch",
+  description:
+    "Apply full-file, diff, or targeted SEARCH/REPLACE edits pasted from an external chat.",
+  commands: [
+    {
+      command: COMMAND_APPLY_CLIPBOARD,
+      title: "Chat Bridge: Apply Patch from Clipboard",
+    },
+    {
+      command: COMMAND_APPLY_SELECTED,
+      title: "Chat Bridge: Apply Selected Patch Files",
+    },
+    {
+      command: COMMAND_APPLY_EDITOR,
+      title: "Chat Bridge: Apply Patch from Active Editor",
+    },
+    {
+      command: COMMAND_PREVIEW_CLIPBOARD,
+      title: "Chat Bridge: Preview Patch",
+    },
+    {
+      command: COMMAND_COPY_REPORT,
+      title: "Chat Bridge: Copy Last Report",
+    },
+    {
+      command: COMMAND_UNDO,
+      title: "Chat Bridge: Undo Last Apply",
+    },
+    {
+      command: COMMAND_REDO,
+      title: "Chat Bridge: Redo Last Undo",
+    },
+    {
+      command: COMMAND_HISTORY,
+      title: "Chat Bridge: Show Apply History",
+    },
+    {
+      command: COMMAND_NEW_BUFFER,
+      title: "Chat Bridge: New Patch Buffer",
+    },
+  ],
+  keybindings: [
+    {
+      command: COMMAND_APPLY_CLIPBOARD,
+      key: "ctrl+alt+shift+v",
+      mac: "cmd+alt+shift+v",
+    },
+  ],
+  configuration: {
+    title: "Dataverse IDE Patch",
+    properties: {
+      [`${CONFIG_SECTION}.${SETTING_CONFIRM}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "Show a confirmation dialog before applying a patch. Leave off for the fast " +
+          "clipboard workflow; `Chat Bridge: Undo Last Apply` is the safety net.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_FUZZY}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "If SEARCH text is not found exactly, retry with whitespace-insensitive matching. " +
+          "Fuzzy matches are called out in the report.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_ALLOW_AMBIGUOUS}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "When SEARCH text matches more than one place, apply the first match instead of " +
+          "failing. Off by default so a too-short search block cannot edit the wrong spot.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_STRIP_LINE_NUMBERS}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Strip `12 | code` line-number prefixes from SEARCH/REPLACE blocks, so a bundle " +
+          "flattened with `dataverseIde.flatten.lineNumbers` can still be patched.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_SAVE_AFTER_APPLY}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Save changed files after applying so the edits are on disk immediately. " +
+          "Edits are still undoable from the editor when this is off.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_REPLY_FORMAT}`]: {
+        type: "string",
+        enum: PATCH_REPLY_FORMATS.map((format) => format.id),
+        enumDescriptions: PATCH_REPLY_FORMATS.map((format) => format.description),
+        default: DEFAULT_REPLY_FORMAT,
+        scope: "window",
+        markdownDescription:
+          "Response format requested by `Chat Bridge: Copy Chat Instructions`. The default " +
+          "`wrapped` puts one outer four-backtick block around all files, with each file " +
+          "as a complete file or a per-file diff, giving one code-block Copy target across " +
+          "chat clients. `full` uses per-file fences, `nofence` uses explicit === FILE === " +
+          "markers for apps that strip code fences, `diff` asks for a unified diff, " +
+          "`search` for SEARCH/REPLACE blocks, and `compact` for the shortest full-file " +
+          "instructions.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_GUARD_FULL_FILES}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Before writing a full-file replacement, check for placeholder lines (`...`, " +
+          "`// rest of file`) and suspiciously large shrink. A confirmation lists the " +
+          "files so a truncated chat reply cannot silently replace a file.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_GUARD_SHRINK_PERCENT}`]: {
+        type: "number",
+        default: 20,
+        minimum: 0,
+        maximum: 100,
+        scope: "window",
+        markdownDescription:
+          "Warn when a full-file replacement keeps fewer than this percentage of the " +
+          "original lines (for files with at least 20 lines). Set `0` to disable the " +
+          "shrink check; placeholder checks still run.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_EXTERNAL_CHANGE_GUARD}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "Add an advisory warning when a file changed outside the Chat Bridge loop since it " +
+          "was last fully read or successfully patched. Multi-round chat edits update the " +
+          "baseline, so they do not trigger this. Off by default.",
+      },
+    },
+  },
+} satisfies Parameters<typeof contributeExtensionManifest>[0];
+
 export default {
   id: "patch",
 
-  async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
+  async activate(
+    context: ExtensionContext,
+    options: { skipManifest?: boolean } = {},
+  ): Promise<vscodeType.Disposable | void> {
     const { vscode, outputChannel, workspaceRootUri } = context;
 
     let lastReport: string | undefined;
@@ -1301,153 +1468,16 @@ export default {
       return changed;
     }
 
-    await contributeExtensionManifest({
-      id: "patch",
-      displayName: "Dataverse IDE Patch",
-      description:
-        "Apply full-file, diff, or targeted SEARCH/REPLACE edits pasted from an external chat.",
-      commands: [
-        {
-          command: COMMAND_APPLY_CLIPBOARD,
-          title: "Chat Patch: Apply from Clipboard",
-        },
-        {
-          command: COMMAND_APPLY_SELECTED,
-          title: "Chat Patch: Apply Selected Files from Clipboard",
-        },
-        {
-          command: COMMAND_APPLY_EDITOR,
-          title: "Chat Patch: Apply from Active Editor",
-        },
-        {
-          command: COMMAND_PREVIEW_CLIPBOARD,
-          title: "Chat Patch: Preview Clipboard",
-        },
-        {
-          command: COMMAND_COPY_PROMPT,
-          title: "Chat Patch: Copy Chat Instructions",
-        },
-        {
-          command: COMMAND_CHOOSE_FORMAT,
-          title: "Chat Patch: Choose Reply Format",
-        },
-        {
-          command: COMMAND_COPY_REPORT,
-          title: "Chat Patch: Copy Last Report",
-        },
-        {
-          command: COMMAND_UNDO,
-          title: "Chat Patch: Undo Last Apply",
-        },
-        {
-          command: COMMAND_REDO,
-          title: "Chat Patch: Redo Last Undo",
-        },
-        {
-          command: COMMAND_HISTORY,
-          title: "Chat Patch: Show Apply History",
-        },
-        {
-          command: COMMAND_NEW_BUFFER,
-          title: "Chat Patch: New Patch Buffer",
-        },
-      ],
-      keybindings: [
-        {
-          command: COMMAND_APPLY_CLIPBOARD,
-          key: "ctrl+alt+shift+v",
-          mac: "cmd+alt+shift+v",
-        },
-      ],
-      configuration: {
-        title: "Dataverse IDE Patch",
-        properties: {
-          [`${CONFIG_SECTION}.${SETTING_CONFIRM}`]: {
-            type: "boolean",
-            default: false,
-            scope: "window",
-            markdownDescription:
-              "Show a confirmation dialog before applying a patch. Leave off for the fast " +
-              "clipboard workflow; `Chat Patch: Undo Last Apply` is the safety net.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_FUZZY}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "If SEARCH text is not found exactly, retry with whitespace-insensitive matching. " +
-              "Fuzzy matches are called out in the report.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_ALLOW_AMBIGUOUS}`]: {
-            type: "boolean",
-            default: false,
-            scope: "window",
-            markdownDescription:
-              "When SEARCH text matches more than one place, apply the first match instead of " +
-              "failing. Off by default so a too-short search block cannot edit the wrong spot.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_STRIP_LINE_NUMBERS}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "Strip `12 | code` line-number prefixes from SEARCH/REPLACE blocks, so a bundle " +
-              "flattened with `dataverseIde.flatten.lineNumbers` can still be patched.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_SAVE_AFTER_APPLY}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "Save changed files after applying so the edits are on disk immediately. " +
-              "Edits are still undoable from the editor when this is off.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_REPLY_FORMAT}`]: {
-            type: "string",
-            enum: PATCH_REPLY_FORMATS.map((format) => format.id),
-            enumDescriptions: PATCH_REPLY_FORMATS.map((format) => format.description),
-            default: DEFAULT_REPLY_FORMAT,
-            scope: "window",
-            markdownDescription:
-              "Response format requested by `Chat Patch: Copy Chat Instructions`. The default " +
-              "`wrapped` puts one outer four-backtick block around all files, with each file " +
-              "as a complete file or a per-file diff, giving one code-block Copy target across " +
-              "chat clients. `full` uses per-file fences, `nofence` uses explicit === FILE === " +
-              "markers for apps that strip code fences, `diff` asks for a unified diff, " +
-              "`search` for SEARCH/REPLACE blocks, and `compact` for the shortest full-file " +
-              "instructions.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_GUARD_FULL_FILES}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "Before writing a full-file replacement, check for placeholder lines (`...`, " +
-              "`// rest of file`) and suspiciously large shrink. A confirmation lists the " +
-              "files so a truncated chat reply cannot silently replace a file.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_GUARD_SHRINK_PERCENT}`]: {
-            type: "number",
-            default: 20,
-            minimum: 0,
-            maximum: 100,
-            scope: "window",
-            markdownDescription:
-              "Warn when a full-file replacement keeps fewer than this percentage of the " +
-              "original lines (for files with at least 20 lines). Set `0` to disable the " +
-              "shrink check; placeholder checks still run.",
-          },
-        },
-      },
-      readme: true,
-    });
+    if (!options?.skipManifest) {
+      await contributeExtensionManifest(MANIFEST);
+    }
 
     async function copyReport(): Promise<void> {
       await historyLoaded;
 
       if (lastReport == null) {
         void vscode.window.showInformationMessage(
-          "Chat Patch: there is no report yet. Apply a patch first.",
+          "Chat Bridge: there is no report yet. Apply a patch first.",
         );
 
         return;
@@ -1455,13 +1485,13 @@ export default {
 
       await vscode.env.clipboard.writeText(lastReport);
       void vscode.window.showInformationMessage(
-        "Chat Patch: report copied. Paste it into the chat to fix failed edits.",
+        "Chat Bridge: report copied. Paste it into the chat to fix failed edits.",
       );
     }
 
     async function undoLastApply(): Promise<void> {
       if (applying) {
-        void vscode.window.showWarningMessage("Chat Patch: an apply is still in progress.");
+        void vscode.window.showWarningMessage("Chat Bridge: an apply is still in progress.");
 
         return;
       }
@@ -1471,7 +1501,9 @@ export default {
       const batch = history[history.length - 1];
 
       if (batch == null) {
-        void vscode.window.showInformationMessage("Chat Patch: there is no applied patch to undo.");
+        void vscode.window.showInformationMessage(
+          "Chat Bridge: there is no applied patch to undo.",
+        );
 
         return;
       }
@@ -1480,7 +1512,7 @@ export default {
 
       if (changedSince.length > 0) {
         const choice = await vscode.window.showWarningMessage(
-          `Chat Patch: these files changed after that apply:\n\n${changedSince.join("\n")}` +
+          `Chat Bridge: these files changed after that apply:\n\n${changedSince.join("\n")}` +
             "\n\nUndo anyway?",
           { modal: true },
           "Undo Anyway",
@@ -1501,14 +1533,14 @@ export default {
       outputChannel.appendLine(`[patch] undo apply ${batch.id}: ${batch.summary}`);
 
       void vscode.window.showInformationMessage(
-        `Chat Patch: reverted ${batch.files.length} file(s). ` +
+        `Chat Bridge: reverted ${batch.files.length} file(s). ` +
           `${history.length} older apply(ies) remain available to undo.`,
       );
     }
 
     async function redoLastUndo(): Promise<void> {
       if (applying) {
-        void vscode.window.showWarningMessage("Chat Patch: an apply is still in progress.");
+        void vscode.window.showWarningMessage("Chat Bridge: an apply is still in progress.");
 
         return;
       }
@@ -1518,7 +1550,7 @@ export default {
       const batch = redoStack[redoStack.length - 1];
 
       if (batch == null) {
-        void vscode.window.showInformationMessage("Chat Patch: there is no undone patch to redo.");
+        void vscode.window.showInformationMessage("Chat Bridge: there is no undone patch to redo.");
 
         return;
       }
@@ -1527,7 +1559,7 @@ export default {
 
       if (changedSince.length > 0) {
         const choice = await vscode.window.showWarningMessage(
-          `Chat Patch: these files changed after the undo:\n\n${changedSince.join("\n")}` +
+          `Chat Bridge: these files changed after the undo:\n\n${changedSince.join("\n")}` +
             "\n\nRedo anyway?",
           { modal: true },
           "Redo Anyway",
@@ -1548,7 +1580,7 @@ export default {
       outputChannel.appendLine(`[patch] redo apply ${batch.id}: ${batch.summary}`);
 
       void vscode.window.showInformationMessage(
-        `Chat Patch: re-applied ${batch.files.length} file(s).`,
+        `Chat Bridge: re-applied ${batch.files.length} file(s).`,
       );
     }
 
@@ -1557,7 +1589,7 @@ export default {
 
       if (history.length === 0 && redoStack.length === 0) {
         void vscode.window.showInformationMessage(
-          "Chat Patch: no applied patches in this workspace yet.",
+          "Chat Bridge: no applied patches in this workspace yet.",
         );
 
         return;
@@ -1636,7 +1668,7 @@ export default {
       options: ApplyTextOptions = {},
     ): Promise<void> {
       if (applying) {
-        void vscode.window.showWarningMessage("Chat Patch: another patch is still being applied.");
+        void vscode.window.showWarningMessage("Chat Bridge: another patch is still being applied.");
 
         return;
       }
@@ -1675,14 +1707,16 @@ export default {
           guardOwned = false;
 
           const choice = await vscode.window.showWarningMessage(
-            "Chat Patch: no patch blocks found. Ask the chat for complete files using " +
+            "Chat Bridge: no patch blocks found. Ask the chat for complete files using " +
               "`### File: path` plus a fenced block, or a unified diff for files too large to " +
               "reproduce.",
             "Copy Instructions",
           );
 
           if (choice === "Copy Instructions") {
-            await vscode.env.clipboard.writeText(buildPatchPrompt(configuration.replyFormat));
+            await vscode.env.clipboard.writeText(
+              buildBridgeInstructions(configuration.replyFormat),
+            );
           }
 
           return;
@@ -1691,7 +1725,7 @@ export default {
         if (configuration.confirmApply) {
           const paths = new Set(parsed.edits.map((edit) => edit.path));
           const choice = await vscode.window.showWarningMessage(
-            `Chat Patch: apply ${parsed.edits.length} edit(s) to ${paths.size} file(s)?`,
+            `Chat Bridge: apply ${parsed.edits.length} edit(s) to ${paths.size} file(s)?`,
             { modal: true },
             "Apply",
           );
@@ -1713,7 +1747,7 @@ export default {
 
           if (selected.length === 0) {
             void vscode.window.showInformationMessage(
-              "Chat Patch: no files were selected; nothing was written.",
+              "Chat Bridge: no files were selected; nothing was written.",
             );
 
             return;
@@ -1773,29 +1807,29 @@ export default {
         if (outcome.failures.length > 0) {
           const warningPart =
             actionableWarnings.length > 0
-              ? `; ${actionableWarnings.length} block(s) need attention`
+              ? `; ${actionableWarnings.length} warning(s) need attention`
               : "";
 
           choice = await vscode.window.showWarningMessage(
-            `Chat Patch: applied ${outcome.applied.length} file(s); ` +
+            `Chat Bridge: applied ${outcome.applied.length} file(s); ` +
               `${outcome.failures.length} failed${warningPart}.`,
             ...actions,
           );
         } else if (outcome.applied.length === 0) {
           choice = await vscode.window.showWarningMessage(
-            "Chat Patch: nothing was applied (the files were already up to date or no edits matched).",
+            "Chat Bridge: nothing was applied (the files were already up to date or no edits matched).",
             ...actions,
           );
         } else if (actionableWarnings.length > 0) {
           choice = await vscode.window.showWarningMessage(
-            `Chat Patch: applied ${outcome.applied.length} file(s); ` +
-              `${actionableWarnings.length} block(s) were skipped or need attention. ` +
+            `Chat Bridge: applied ${outcome.applied.length} file(s); ` +
+              `${actionableWarnings.length} warning(s) need attention. ` +
               "Choose Copy Report for details.",
             ...actions,
           );
         } else {
           choice = await vscode.window.showInformationMessage(
-            `Chat Patch: applied ${outcome.replacements} edit(s) to ${outcome.applied.length} file(s).`,
+            `Chat Bridge: applied ${outcome.replacements} edit(s) to ${outcome.applied.length} file(s).`,
             ...actions,
           );
         }
@@ -1805,8 +1839,8 @@ export default {
 
           if (batchId == null || latest?.id !== batchId) {
             void vscode.window.showInformationMessage(
-              "Chat Patch: a newer patch was applied after this notification appeared, so " +
-                "this Undo was ignored. Use `Chat Patch: Undo Last Apply` for the latest one.",
+              "Chat Bridge: a newer patch was applied after this notification appeared, so " +
+                "this Undo was ignored. Use `Chat Bridge: Undo Last Apply` for the latest one.",
             );
           } else {
             await undoLastApply();
@@ -1818,7 +1852,7 @@ export default {
         const message = error instanceof Error ? error.message : String(error);
 
         outputChannel.appendLine(`[patch] ${sourceLabel} failed: ${message}`);
-        void vscode.window.showErrorMessage(`Chat Patch: ${message}`);
+        void vscode.window.showErrorMessage(`Chat Bridge: ${message}`);
       } finally {
         if (guardOwned) {
           applying = false;
@@ -1833,7 +1867,7 @@ export default {
         text = await vscode.env.clipboard.readText();
       } catch (error) {
         const choice = await vscode.window.showWarningMessage(
-          `Chat Patch: could not read the clipboard (${
+          `Chat Bridge: could not read the clipboard (${
             error instanceof Error ? error.message : String(error)
           }). Paste the reply into an editor instead.`,
           "New Patch Buffer",
@@ -1848,8 +1882,8 @@ export default {
 
       if (text.trim() === "") {
         const choice = await vscode.window.showWarningMessage(
-          "Chat Patch: the clipboard is empty, or the browser denied clipboard access. " +
-            "Paste the reply into an editor and use `Chat Patch: Apply from Active Editor`.",
+          "Chat Bridge: the clipboard is empty, or the browser denied clipboard access. " +
+            "Paste the reply into an editor and use `Chat Bridge: Apply from Active Editor`.",
           "New Patch Buffer",
         );
 
@@ -1890,7 +1924,7 @@ export default {
 
       if (parsed.edits.length === 0 && parsed.warnings.length === 0) {
         void vscode.window.showWarningMessage(
-          "Chat Patch: no patch blocks found in the clipboard.",
+          "Chat Bridge: no patch blocks found in the clipboard.",
         );
 
         return;
@@ -1903,53 +1937,12 @@ export default {
       await showPreview(vscode, plan, findings);
     }
 
-    async function chooseReplyFormat(): Promise<void> {
-      const configuration = readConfiguration(vscode, workspaceRootUri);
-      const picked = await vscode.window.showQuickPick(
-        PATCH_REPLY_FORMATS.map((format) => ({
-          label: format.label,
-          description:
-            format.id === configuration.replyFormat
-              ? `${format.description} (current)`
-              : format.description,
-          id: format.id,
-        })),
-        {
-          title: "Chat Patch: reply format",
-          placeHolder: "Choose the format the chat should send back.",
-        },
-      );
-
-      if (picked == null) {
-        return;
-      }
-
-      try {
-        await vscode.workspace
-          .getConfiguration(CONFIG_SECTION, workspaceRootUri)
-          .update(SETTING_REPLY_FORMAT, picked.id, vscode.ConfigurationTarget.Workspace);
-        replyFormatOverride = undefined;
-      } catch (error) {
-        replyFormatOverride = picked.id;
-        outputChannel.appendLine(
-          `[patch] could not save reply format: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-
-      await vscode.env.clipboard.writeText(buildPatchPrompt(picked.id));
-      void vscode.window.showInformationMessage(
-        `Chat Patch: reply format set to "${picked.label}". Instructions copied.`,
-      );
-    }
-
     async function applyFromEditor(): Promise<void> {
       const editor = vscode.window.activeTextEditor;
 
       if (editor == null) {
         void vscode.window.showWarningMessage(
-          "Chat Patch: open or paste the chat reply into an editor first.",
+          "Chat Bridge: open or paste the chat reply into an editor first.",
         );
 
         return;
@@ -1958,7 +1951,7 @@ export default {
       const text = editor.document.getText();
 
       if (text.trim() === "") {
-        void vscode.window.showWarningMessage("Chat Patch: the active editor is empty.");
+        void vscode.window.showWarningMessage("Chat Bridge: the active editor is empty.");
         return;
       }
 
@@ -1982,16 +1975,6 @@ export default {
       vscode.commands.registerCommand(COMMAND_APPLY_SELECTED, applySelectedFromClipboard),
       vscode.commands.registerCommand(COMMAND_APPLY_EDITOR, applyFromEditor),
       vscode.commands.registerCommand(COMMAND_PREVIEW_CLIPBOARD, previewFromClipboard),
-      vscode.commands.registerCommand(COMMAND_COPY_PROMPT, async () => {
-        const configuration = readConfiguration(vscode, workspaceRootUri);
-
-        await vscode.env.clipboard.writeText(buildPatchPrompt(configuration.replyFormat));
-        void vscode.window.showInformationMessage(
-          `Chat Patch: instructions copied (${configuration.replyFormat} format). ` +
-            "Paste them into the chat before asking for changes.",
-        );
-      }),
-      vscode.commands.registerCommand(COMMAND_CHOOSE_FORMAT, chooseReplyFormat),
       vscode.commands.registerCommand(COMMAND_COPY_REPORT, copyReport),
       vscode.commands.registerCommand(COMMAND_UNDO, undoLastApply),
       vscode.commands.registerCommand(COMMAND_REDO, redoLastUndo),

@@ -13,7 +13,7 @@ import {
   globBaseSegments,
   globStartsInside,
   isGlobPattern,
-} from "../src/extensions/flatten/glob.ts";
+} from "../src/extensions/chat-bridge/flatten/glob.ts";
 
 assert.equal(isGlobPattern("src"), false);
 assert.equal(isGlobPattern("node_modules/pkg/README.md"), false);

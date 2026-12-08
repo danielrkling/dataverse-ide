@@ -1,10 +1,10 @@
 import type * as vscodeType from "vscode";
 
-import { contributeExtensionManifest } from "../api.js";
+import { contributeExtensionManifest } from "../../api.js";
 
 import { buildBridgeInstructions } from "./instructions.js";
 
-import { containsReadRequest, looksLikePatchText, parseReadRequests } from "./protocol.js";
+import { containsContextRequest, looksLikePatchText, parseContextRequests } from "./protocol.js";
 
 import { buildReadResponse, formatBytes, type ReadOptions } from "./read.js";
 
@@ -15,16 +15,16 @@ import {
   type PatchReplyFormat,
 } from "../patch/prompt.js";
 
-import type { ExtensionContext, IdeExtension } from "../api.js";
+import type { ExtensionContext, IdeExtension } from "../../api.js";
 
 /*
  * Chat bridge: the clipboard loop for an external chat.
  *
- * - Smart Paste routes a reply to either the patch extension or the READ
- *   request reader.
- * - READ requests pull only the files/ranges the chat asked for, instead of
+ * - Smart Paste routes a reply to either the patch extension or the context
+ *   request reader (READ/LIST/SEARCH/GIT DIFF).
+ * - Context requests pull only the files/ranges the chat asked for, instead of
  *   flattening the whole project.
- * - One combined instruction block covers both patches and READ requests.
+ * - One combined instruction block covers both patches and context requests.
  */
 
 const CONFIG_SECTION = "dataverseIde.bridge";
@@ -32,8 +32,10 @@ const CONFIG_SECTION = "dataverseIde.bridge";
 const SETTING_MAX_FILES = "maxFiles";
 const SETTING_MAX_TOTAL_BYTES = "maxTotalBytes";
 const SETTING_MAX_FILE_BYTES = "maxFileBytes";
+const SETTING_SEARCH_MAX_RESULTS = "searchMaxResults";
 const SETTING_ALLOW_SECRETS = "allowSecrets";
 const SETTING_EXCLUDE = "exclude";
+const SETTING_OPEN_RESPONSE = "openResponseInEditor";
 
 const PATCH_CONFIG_SECTION = "dataverseIde.patch";
 const SETTING_PATCH_FORMAT = "replyFormat";
@@ -46,33 +48,148 @@ const COMMAND_ANSWER_EDITOR = "dataverseIde.bridge.answerEditor";
 const COMMAND_COPY_INSTRUCTIONS = "dataverseIde.bridge.copyInstructions";
 const COMMAND_CHOOSE_FORMAT = "dataverseIde.bridge.chooseFormat";
 
-type BridgeConfiguration = ReadOptions;
+type BridgeConfiguration = ReadOptions & {
+  openResponseInEditor: boolean;
+};
 
 function readConfiguration(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
+  workspaceHandle: FileSystemDirectoryHandle | undefined,
 ): BridgeConfiguration {
   const config = vscode.workspace.getConfiguration(CONFIG_SECTION, rootUri);
   const maxFiles = config.get<number>(SETTING_MAX_FILES, 40);
   const maxTotalBytes = config.get<number>(SETTING_MAX_TOTAL_BYTES, 1_000_000);
   const maxFileBytes = config.get<number>(SETTING_MAX_FILE_BYTES, 400_000);
+  const maxSearchResults = config.get<number>(SETTING_SEARCH_MAX_RESULTS, 200);
   const exclude = config.get<unknown>(SETTING_EXCLUDE, []);
 
   return {
     maxFiles: Math.max(1, Math.floor(maxFiles)),
     maxTotalBytes: Math.max(1, Math.floor(maxTotalBytes)),
     maxFileBytes: Math.max(1, Math.floor(maxFileBytes)),
+    maxSearchResults: Math.max(1, Math.floor(maxSearchResults)),
     allowSecrets: config.get<boolean>(SETTING_ALLOW_SECRETS, false),
     exclude: Array.isArray(exclude)
       ? exclude.filter((entry): entry is string => typeof entry === "string")
       : [],
+    workspaceHandle,
+    openResponseInEditor: config.get<boolean>(SETTING_OPEN_RESPONSE, true),
   };
 }
+
+export const MANIFEST = {
+  id: "bridge",
+  displayName: "Dataverse IDE Chat Bridge",
+  description:
+    "Smart-paste routing for external-chat patches and context requests, plus a combined instruction block.",
+  commands: [
+    {
+      command: COMMAND_SMART_PASTE,
+      title: "Chat Bridge: Smart Paste from Clipboard",
+    },
+    {
+      command: COMMAND_ANSWER_CLIPBOARD,
+      title: "Chat Bridge: Answer Context Request from Clipboard",
+    },
+    {
+      command: COMMAND_ANSWER_EDITOR,
+      title: "Chat Bridge: Answer Context Request from Active Editor",
+    },
+    {
+      command: COMMAND_COPY_INSTRUCTIONS,
+      title: "Chat Bridge: Copy Instructions",
+    },
+    {
+      command: COMMAND_CHOOSE_FORMAT,
+      title: "Chat Bridge: Choose Reply Format",
+    },
+  ],
+  keybindings: [
+    {
+      command: COMMAND_SMART_PASTE,
+      key: "ctrl+alt+v",
+      mac: "cmd+alt+v",
+    },
+    {
+      command: COMMAND_ANSWER_CLIPBOARD,
+      key: "ctrl+alt+r",
+      mac: "cmd+alt+r",
+    },
+  ],
+  configuration: {
+    title: "Dataverse IDE Chat Bridge",
+    properties: {
+      [`${CONFIG_SECTION}.${SETTING_MAX_FILES}`]: {
+        type: "number",
+        default: 40,
+        minimum: 1,
+        scope: "window",
+        markdownDescription:
+          "Maximum files included in one context response. The response reports when it stops early.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_MAX_TOTAL_BYTES}`]: {
+        type: "number",
+        default: 1_000_000,
+        minimum: 1,
+        scope: "window",
+        markdownDescription:
+          "Maximum total content bytes included in one context response. The response reports when it stops early.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_MAX_FILE_BYTES}`]: {
+        type: "number",
+        default: 400_000,
+        minimum: 1,
+        scope: "window",
+        markdownDescription:
+          "Files larger than this are skipped with a note. Request a line range to read part of a large file.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_SEARCH_MAX_RESULTS}`]: {
+        type: "number",
+        default: 200,
+        minimum: 1,
+        maximum: 1000,
+        scope: "window",
+        markdownDescription:
+          "Maximum matching lines returned by one SEARCH request. The request can lower this with `max:`.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_ALLOW_SECRETS}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "Include secret-like files (`.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`) in context " +
+          "responses. Off by default so a chat request cannot pull secrets into the conversation.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_EXCLUDE}`]: {
+        type: "array",
+        items: { type: "string" },
+        default: [],
+        scope: "window",
+        markdownDescription:
+          "Additional glob patterns excluded from context responses, matched against " +
+          "workspace-relative paths. `.git`, `_git` and `.ide-build` are always skipped; " +
+          "`node_modules` and `dist` are readable when requested.",
+      },
+      [`${CONFIG_SECTION}.${SETTING_OPEN_RESPONSE}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Open the context response in an untitled editor as well as copying it to the " +
+          "clipboard. Turn this off for a pure copy-to-clipboard workflow.",
+      },
+    },
+  },
+} satisfies Parameters<typeof contributeExtensionManifest>[0];
 
 export default {
   id: "bridge",
 
-  async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
+  async activate(
+    context: ExtensionContext,
+    options: { skipManifest?: boolean } = {},
+  ): Promise<vscodeType.Disposable | void> {
     const { vscode, outputChannel, workspaceRootUri } = context;
 
     /*
@@ -91,94 +208,9 @@ export default {
       return normalizeReplyFormat(config.get<unknown>(SETTING_PATCH_FORMAT, DEFAULT_REPLY_FORMAT));
     }
 
-    await contributeExtensionManifest({
-      id: "bridge",
-      displayName: "Dataverse IDE Chat Bridge",
-      description:
-        "Smart-paste routing for external-chat patches and READ requests, plus a combined instruction block.",
-      commands: [
-        {
-          command: COMMAND_SMART_PASTE,
-          title: "Chat Bridge: Smart Paste from Clipboard",
-        },
-        {
-          command: COMMAND_ANSWER_CLIPBOARD,
-          title: "Chat Bridge: Answer READ Request from Clipboard",
-        },
-        {
-          command: COMMAND_ANSWER_EDITOR,
-          title: "Chat Bridge: Answer READ Request from Active Editor",
-        },
-        {
-          command: COMMAND_COPY_INSTRUCTIONS,
-          title: "Chat Bridge: Copy Instructions",
-        },
-        {
-          command: COMMAND_CHOOSE_FORMAT,
-          title: "Chat Bridge: Choose Reply Format",
-        },
-      ],
-      keybindings: [
-        {
-          command: COMMAND_SMART_PASTE,
-          key: "ctrl+alt+v",
-          mac: "cmd+alt+v",
-        },
-        {
-          command: COMMAND_ANSWER_CLIPBOARD,
-          key: "ctrl+alt+r",
-          mac: "cmd+alt+r",
-        },
-      ],
-      configuration: {
-        title: "Dataverse IDE Chat Bridge",
-        properties: {
-          [`${CONFIG_SECTION}.${SETTING_MAX_FILES}`]: {
-            type: "number",
-            default: 40,
-            minimum: 1,
-            scope: "window",
-            markdownDescription:
-              "Maximum files included in one READ response. The response reports when it stops early.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_MAX_TOTAL_BYTES}`]: {
-            type: "number",
-            default: 1_000_000,
-            minimum: 1,
-            scope: "window",
-            markdownDescription:
-              "Maximum total file bytes included in one READ response. The response reports when it stops early.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_MAX_FILE_BYTES}`]: {
-            type: "number",
-            default: 400_000,
-            minimum: 1,
-            scope: "window",
-            markdownDescription:
-              "Files larger than this are skipped with a note. Request a line range to read part of a large file.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_ALLOW_SECRETS}`]: {
-            type: "boolean",
-            default: false,
-            scope: "window",
-            markdownDescription:
-              "Include secret-like files (`.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`) in READ " +
-              "responses. Off by default so a chat request cannot pull secrets into the conversation.",
-          },
-          [`${CONFIG_SECTION}.${SETTING_EXCLUDE}`]: {
-            type: "array",
-            items: { type: "string" },
-            default: [],
-            scope: "window",
-            markdownDescription:
-              "Additional glob patterns excluded from READ responses, matched against " +
-              "workspace-relative paths. `.git`, `_git` and `.ide-build` are always skipped; " +
-              "`node_modules` and `dist` are readable when requested.",
-          },
-        },
-      },
-      readme: true,
-    });
+    if (!options?.skipManifest) {
+      await contributeExtensionManifest(MANIFEST);
+    }
 
     async function newBuffer(): Promise<void> {
       const document = await vscode.workspace.openTextDocument({
@@ -212,7 +244,7 @@ export default {
       if (text.trim() === "") {
         const choice = await vscode.window.showWarningMessage(
           "Chat Bridge: the clipboard is empty, or the browser denied clipboard access. " +
-            "Paste the reply into an editor and use `Chat Bridge: Answer READ Request from Active Editor`.",
+            "Paste the reply into an editor and use `Chat Bridge: Answer Context Request from Active Editor`.",
           "New Patch Buffer",
         );
 
@@ -226,13 +258,17 @@ export default {
       return text;
     }
 
-    async function answerReadText(
+    async function answerContextText(
       text: string,
       sourceLabel: string,
       deferredPatch = false,
     ): Promise<void> {
-      const parsed = parseReadRequests(text);
-      const configuration = readConfiguration(vscode, workspaceRootUri);
+      const parsed = parseContextRequests(text);
+      const configuration = readConfiguration(
+        vscode,
+        workspaceRootUri,
+        context.workspaceDirectoryHandle,
+      );
 
       for (const warning of parsed.warnings) {
         outputChannel.appendLine(`[bridge] ${sourceLabel}: ${warning}`);
@@ -241,7 +277,7 @@ export default {
       const result = await buildReadResponse(vscode, workspaceRootUri, parsed, configuration).catch(
         (error: unknown) => {
           void vscode.window.showErrorMessage(
-            `Chat Bridge: could not build the READ response: ${
+            `Chat Bridge: could not build the context response: ${
               error instanceof Error ? error.message : String(error)
             }`,
           );
@@ -264,19 +300,21 @@ export default {
         outputChannel.appendLine(`[bridge]   - ${warning}`);
       }
 
-      try {
-        const document = await vscode.workspace.openTextDocument({
-          content: result.content,
-          language: "markdown",
-        });
+      if (configuration.openResponseInEditor) {
+        try {
+          const document = await vscode.workspace.openTextDocument({
+            content: result.content,
+            language: "markdown",
+          });
 
-        await vscode.window.showTextDocument(document, { preview: true });
-      } catch (error) {
-        outputChannel.appendLine(
-          `[bridge] could not open the response preview: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+          await vscode.window.showTextDocument(document, { preview: true });
+        } catch (error) {
+          outputChannel.appendLine(
+            `[bridge] could not open the response preview: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
       }
 
       try {
@@ -291,7 +329,21 @@ export default {
         return;
       }
 
-      const summary = `Read ${result.fileCount} file(s) (${formatBytes(result.bytes)}).`;
+      const summaryParts = [`${result.fileCount} file(s)`];
+
+      if (result.listCount > 0) {
+        summaryParts.push(`${result.listCount} listing(s)`);
+      }
+
+      if (result.searchCount > 0) {
+        summaryParts.push(`${result.searchCount} search(es)`);
+      }
+
+      if (result.diffCount > 0) {
+        summaryParts.push(`${result.diffCount} diff(s)`);
+      }
+
+      const summary = `Context: ${summaryParts.join(", ")} (${formatBytes(result.bytes)}).`;
 
       if (deferredPatch) {
         void vscode.window.showWarningMessage(
@@ -334,25 +386,25 @@ export default {
         return;
       }
 
-      const hasRead = containsReadRequest(text);
+      const hasContext = containsContextRequest(text);
       const hasPatch = looksLikePatchText(text);
 
-      if (hasRead && hasPatch) {
+      if (hasContext && hasPatch) {
         const choice = await vscode.window.showQuickPick(
           [
             {
-              label: "Answer READ request",
+              label: "Answer context request",
               description: "Copy the requested files; leave the patch unapplied.",
               id: "read",
             },
             {
               label: "Apply patch",
-              description: "Apply the patch; ignore the READ block.",
+              description: "Apply the patch; ignore the context request.",
               id: "patch",
             },
           ],
           {
-            title: "Chat Bridge: both a READ request and a patch were found",
+            title: "Chat Bridge: both a context request and a patch were found",
             placeHolder: "Which one should I do first?",
           },
         );
@@ -362,7 +414,7 @@ export default {
         }
 
         if (choice.id === "read") {
-          await answerReadText(text, "smart paste", true);
+          await answerContextText(text, "smart paste", true);
         } else {
           await applyPatchClipboard();
         }
@@ -370,8 +422,8 @@ export default {
         return;
       }
 
-      if (hasRead) {
-        await answerReadText(text, "smart paste");
+      if (hasContext) {
+        await answerContextText(text, "smart paste");
         return;
       }
 
@@ -381,7 +433,7 @@ export default {
       }
 
       const choice = await vscode.window.showWarningMessage(
-        "Chat Bridge: no READ block or patch content found. Copy the combined instructions " +
+        "Chat Bridge: no context request or patch content found. Copy the combined instructions " +
           "into the chat first.",
         "Copy Instructions",
       );
@@ -409,7 +461,7 @@ export default {
         return;
       }
 
-      await answerReadText(
+      await answerContextText(
         text,
         `editor:${vscode.workspace.asRelativePath(editor.document.uri, false)}`,
       );
@@ -429,7 +481,7 @@ export default {
       }
 
       void vscode.window.showInformationMessage(
-        `Chat Bridge: instructions copied (${format} patch format + READ blocks). ` +
+        `Chat Bridge: instructions copied (${format} patch format + context requests). ` +
           "Paste them into the chat once.",
       );
 
@@ -451,7 +503,7 @@ export default {
         })),
         {
           title: "Chat Bridge: reply format",
-          placeHolder: "Choose the patch format; READ blocks are always included.",
+          placeHolder: "Choose the patch format; context requests are always included.",
         },
       );
 
@@ -482,7 +534,7 @@ export default {
         const text = await readClipboardText();
 
         if (text != null) {
-          await answerReadText(text, "clipboard");
+          await answerContextText(text, "clipboard");
         }
       }),
       vscode.commands.registerCommand(COMMAND_ANSWER_EDITOR, answerFromEditor),

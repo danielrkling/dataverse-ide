@@ -14,8 +14,11 @@ import type { CommandContext, ExecResult } from "just-bash";
 
 import { CONFIG_SECTION } from "./config.js";
 
-import { registerTerminalCommand, type TerminalCommandDisposable } from "../terminal/registry.js";
-import { workspaceUriForShellPath } from "../terminal/workspaceUri.js";
+import {
+  registerTerminalCommand,
+  type TerminalCommandDisposable,
+} from "../../terminal/registry.js";
+import { workspaceUriForShellPath } from "../../terminal/workspaceUri.js";
 
 const HELP = `usage: flatten [path...] [options]
 

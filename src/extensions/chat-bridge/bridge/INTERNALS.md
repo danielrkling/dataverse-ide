@@ -17,7 +17,7 @@ decides:
 | Clipboard contains | Action                                                                 |
 | ------------------ | ---------------------------------------------------------------------- |
 | only a READ block  | Read the requested files, open the response, copy it to the clipboard. |
-| only a patch       | Run `Chat Patch: Apply from Clipboard`.                                |
+| only a patch       | Run `Chat Bridge: Apply from Clipboard`.                                |
 | both               | Ask whether to answer the READ request first or apply the patch.       |
 | neither            | Offer to copy the combined instructions.                               |
 
@@ -26,7 +26,7 @@ probably written before the chat saw the current files.
 
 The direct commands remain available:
 
-- **`Chat Patch: Apply from Clipboard`** (`Ctrl+Alt+Shift+V`) — always treat the clipboard as a patch.
+- **`Chat Bridge: Apply from Clipboard`** (`Ctrl+Alt+Shift+V`) — always treat the clipboard as a patch.
 - **`Chat Bridge: Answer READ Request from Clipboard`** (`Ctrl+Alt+R`) — always treat it as a READ request.
 - **`Chat Bridge: Answer READ Request from Active Editor`** — use the current editor buffer.
 
@@ -93,7 +93,7 @@ It is opened in an editor and copied to the clipboard. Paste it back into the ch
 
 **`Chat Bridge: Copy Instructions`** copies one block containing:
 
-1. the current patch format (the preset selected by `Chat Patch: Choose Reply Format`)
+1. the current patch format (the preset selected by `Chat Bridge: Choose Reply Format`)
 2. the READ request format above
 
 Paste it into the chat once. After that the chat can either send a patch or ask for files, and
@@ -104,7 +104,8 @@ reply. If it does, Smart Paste asks which action to take.
 
 ## Output channel
 
-Each READ writes a one-line summary and its notes to **Output → Dataverse IDE: bridge**:
+Each READ writes a one-line summary and its notes to **Output → Dataverse IDE: chat-bridge**
+(with a `[bridge]` prefix):
 
 ```text
 [bridge] clipboard: 3 request(s) -> 2 file(s), 12.4 KB, 1 note(s)

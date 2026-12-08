@@ -4,6 +4,7 @@ import type * as vscodeType from "vscode";
 
 import {
   configFilePath,
+  LEGACY_CONFIG_FILE_NAME,
   readDataverseConfig,
   updateDataverseConfig,
   type DataverseConfig,
@@ -16,12 +17,39 @@ import { DataverseMetadataClient } from "./metadataClient.js";
 import {
   DATAVERSE_SCHEMA_FILE_NAME,
   DATAVERSE_SCHEMA_PATH_SETTING,
+  normalizePrefix,
   parseDataverseSchema,
   resolveDataverseSchema,
   type ResolvedSchema,
 } from "./schema.js";
 import { buildSchemaPlan, formatSchemaPlan, type SchemaPlan } from "./schemaPlan.js";
 import { applySchemaPlan } from "./provisioner.js";
+
+import { DataverseSolutionClient } from "./solution/client.js";
+import type { DataverseSolutionInfo, SolutionConfig } from "./solution/types.js";
+import {
+  readSolutionConfig,
+  relativePathFromUri,
+  solutionConfigPath,
+  solutionFolderUri,
+  LEGACY_SOLUTION_CONFIG_FILE_NAME,
+  SOLUTION_CONFIG_FILE_NAME,
+  SOLUTION_LOCAL_FILE_NAME,
+  SOLUTION_LOCAL_PATH_SETTING,
+  SOLUTION_PATH_SETTING,
+  updateSolutionConfig,
+  writeSolutionConfig,
+} from "./solution/config.js";
+import { slugify } from "./solution/pure.js";
+import {
+  formatApplyResult,
+  formatSolutionPlan,
+  runSolution,
+  solutionScaffoldConfig,
+} from "./solution/orchestrator.js";
+import { pullSolution } from "./solution/pull.js";
+import { scaffoldSolution } from "./solution/scaffold.js";
+import { readManifest } from "./solution/manifest.js";
 
 import { createGlobMatcher, scanGlob } from "../shared/glob.js";
 
@@ -335,6 +363,22 @@ export async function installDataverseUploadExtension(
                 "Workspace-relative path of the Dataverse schema provisioning file. Example: config/dataverse.schema.json.",
             },
 
+            "dataverseIde.dataverse.solutionPath": {
+              type: "string",
+              default: SOLUTION_CONFIG_FILE_NAME,
+              scope: "window",
+              description:
+                "Workspace-relative path of the solution provisioning config. Example: config/dataverse.solution.json.",
+            },
+
+            "dataverseIde.dataverse.solutionLocalPath": {
+              type: "string",
+              default: SOLUTION_LOCAL_FILE_NAME,
+              scope: "window",
+              description:
+                "Workspace-relative path of the local solution overrides file (connection bindings, secrets).",
+            },
+
             "dataverseIde.user.name": {
               type: "string",
               default: "",
@@ -382,7 +426,7 @@ export async function installDataverseUploadExtension(
           },
           {
             command: "dataverseIde.dataverse.openSchema",
-            title: "Dataverse: Open dataverse.schema.json",
+            title: "Dataverse: Open Legacy Schema (dataverse.schema.json)",
           },
           {
             command: "dataverseIde.dataverse.previewSchema",
@@ -398,7 +442,39 @@ export async function installDataverseUploadExtension(
           },
           {
             command: "dataverseIde.dataverse.openConfig",
-            title: "Dataverse: Open dataverse.config.json",
+            title: "Dataverse: Open dataverse/config.json",
+          },
+          {
+            command: "dataverseIde.dataverse.openSolution",
+            title: "Dataverse: Open dataverse/solution.json",
+          },
+          {
+            command: "dataverseIde.dataverse.initializeSolution",
+            title: "Dataverse: Initialize Solution",
+          },
+          {
+            command: "dataverseIde.dataverse.migrateLayout",
+            title: "Dataverse: Move Files into dataverse/ Folder",
+          },
+          {
+            command: "dataverseIde.dataverse.selectSolution",
+            title: "Dataverse: Select Solution…",
+          },
+          {
+            command: "dataverseIde.dataverse.pullSolution",
+            title: "Dataverse: Pull Solution",
+          },
+          {
+            command: "dataverseIde.dataverse.planSolution",
+            title: "Dataverse: Plan Solution",
+          },
+          {
+            command: "dataverseIde.dataverse.pushSolution",
+            title: "Dataverse: Push Solution",
+          },
+          {
+            command: "dataverseIde.dataverse.pushSolutionComponent",
+            title: "Dataverse: Push Solution Component",
           },
         ],
 
@@ -437,6 +513,27 @@ export async function installDataverseUploadExtension(
             {
               command: "dataverseIde.dataverse.openConfig",
             },
+            {
+              command: "dataverseIde.dataverse.openSolution",
+            },
+            {
+              command: "dataverseIde.dataverse.initializeSolution",
+            },
+            {
+              command: "dataverseIde.dataverse.migrateLayout",
+            },
+            {
+              command: "dataverseIde.dataverse.selectSolution",
+            },
+            {
+              command: "dataverseIde.dataverse.pullSolution",
+            },
+            {
+              command: "dataverseIde.dataverse.planSolution",
+            },
+            {
+              command: "dataverseIde.dataverse.pushSolution",
+            },
           ],
 
           "explorer/context": [
@@ -448,6 +545,11 @@ export async function installDataverseUploadExtension(
               command: "dataverseIde.dataverse.previewSelection",
               when: "resourceExtname == .html || resourceExtname == .htm",
               group: "navigation@51",
+            },
+            {
+              command: "dataverseIde.dataverse.pushSolutionComponent",
+              when: "resourceExtname == .json && resourcePath =~ /solution/",
+              group: "navigation@52",
             },
           ],
 
@@ -1192,16 +1294,23 @@ export async function installDataverseUploadExtension(
   const openConfigCommand = vscode.commands.registerCommand(
     "dataverseIde.dataverse.openConfig",
     async () => {
-      const uri = configFilePath(vscode, workspaceRootUri);
+      let uri = configFilePath(vscode, workspaceRootUri);
 
       try {
         await vscode.workspace.fs.stat(uri);
       } catch {
-        /*
-         * Scaffold the file with the defaults on first open so the editor
-         * shows something meaningful to edit.
-         */
-        await updateDataverseConfig(vscode, workspaceRootUri, {});
+        const legacy = vscode.Uri.joinPath(workspaceRootUri, LEGACY_CONFIG_FILE_NAME);
+
+        try {
+          await vscode.workspace.fs.stat(legacy);
+          uri = legacy;
+        } catch {
+          /*
+           * Scaffold the file with the defaults on first open so the editor
+           * shows something meaningful to edit.
+           */
+          await updateDataverseConfig(vscode, workspaceRootUri, {});
+        }
       }
 
       await vscode.window.showTextDocument(uri);
@@ -1418,6 +1527,726 @@ export async function installDataverseUploadExtension(
     },
   );
 
+  function solutionApiBaseUrl(config: { apiBaseUrl?: string }): string {
+    return config.apiBaseUrl?.trim().replace(/\/+$/, "") || window.location.origin;
+  }
+
+  async function showSolutionPlan(content: string): Promise<void> {
+    output.appendLine("");
+    output.appendLine(content);
+    output.show(true);
+
+    try {
+      const document = await vscode.workspace.openTextDocument({
+        content,
+        language: "markdown",
+      });
+
+      await vscode.window.showTextDocument(document, { preview: true });
+    } catch (error) {
+      output.appendLine(
+        `Unable to open the plan preview: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  async function pickSolution(
+    defaultSolution?: string,
+  ): Promise<DataverseSolutionInfo | undefined> {
+    const settings = (await readDataverseConfig(vscode, workspaceRootUri)).config;
+    const client = new DataverseSolutionClient({ apiBaseUrl: settings.apiBaseUrl });
+    const solutions = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Dataverse: reading solutions…",
+        cancellable: false,
+      },
+      () => client.listSolutions(),
+    );
+
+    if (solutions.length === 0) {
+      void vscode.window.showWarningMessage(
+        "No visible Dataverse solutions were found. Create one in the maker portal or run Dataverse: Initialize Solution.",
+      );
+
+      return undefined;
+    }
+
+    const ordered = [...solutions].sort((left, right) => {
+      if (left.uniquename === defaultSolution) {
+        return -1;
+      }
+
+      if (right.uniquename === defaultSolution) {
+        return 1;
+      }
+
+      return (left.friendlyname ?? left.uniquename).localeCompare(
+        right.friendlyname ?? right.uniquename,
+      );
+    });
+
+    const picked = await vscode.window.showQuickPick(
+      ordered.map((solution) => ({
+        label: solution.friendlyname ?? solution.uniquename,
+        description:
+          solution.uniquename === defaultSolution
+            ? `${solution.uniquename} · current`
+            : solution.uniquename,
+        detail: [
+          solution.version == null ? undefined : `v${solution.version}`,
+          solution.ismanaged === true ? "Managed — read-only" : "Unmanaged",
+          solution.publisherPrefix == null ? undefined : `prefix ${solution.publisherPrefix}`,
+        ]
+          .filter((part) => part != null)
+          .join(" · "),
+        solution,
+      })),
+      {
+        placeHolder: `Select a solution in ${solutionApiBaseUrl(settings)}`,
+        matchOnDescription: true,
+        matchOnDetail: true,
+      },
+    );
+
+    return picked?.solution;
+  }
+
+  async function selectSolution(): Promise<SolutionConfig | undefined> {
+    const current = (await readSolutionConfig(vscode, workspaceRootUri)).config;
+    const picked = await pickSolution(current.solution);
+
+    if (picked == null) {
+      return undefined;
+    }
+
+    if (current.solution.length > 0 && current.solution !== picked.uniquename) {
+      try {
+        const manifest = await readManifest(
+          vscode,
+          solutionFolderUri(vscode, workspaceRootUri, current),
+        );
+
+        if (manifest != null && Object.keys(manifest.files).length > 0) {
+          const confirmation = await vscode.window.showWarningMessage(
+            `The solution folder currently contains "${manifest.solution.uniqueName}". Switch to "${picked.uniquename}"? Existing files will be replaced on the next pull.`,
+            { modal: true },
+            "Switch",
+          );
+
+          if (confirmation !== "Switch") {
+            return undefined;
+          }
+        }
+      } catch {
+        // The current folder may not exist yet.
+      }
+    }
+
+    return updateSolutionConfig(vscode, workspaceRootUri, {
+      solution: picked.uniquename,
+      publisher: {
+        ...current.publisher,
+        uniqueName: picked.publisherUniqueName ?? current.publisher.uniqueName,
+        prefix: picked.publisherPrefix ?? current.publisher.prefix,
+      },
+    });
+  }
+
+  const openSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.openSolution",
+    async () => {
+      const uri = solutionConfigPath(vscode, workspaceRootUri);
+
+      try {
+        await vscode.workspace.fs.stat(uri);
+      } catch {
+        const legacy = vscode.Uri.joinPath(workspaceRootUri, LEGACY_SOLUTION_CONFIG_FILE_NAME);
+
+        try {
+          await vscode.workspace.fs.stat(legacy);
+          await vscode.window.showTextDocument(legacy);
+
+          return;
+        } catch {
+          // No legacy config: scaffold the new layout.
+        }
+      }
+
+      const { config } = await readSolutionConfig(vscode, workspaceRootUri);
+
+      await scaffoldSolution(vscode, workspaceRootUri, config);
+      await vscode.window.showTextDocument(uri);
+    },
+  );
+
+  async function pathExists(uri: vscodeType.Uri): Promise<boolean> {
+    try {
+      await vscode.workspace.fs.stat(uri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function moveEntry(
+    source: vscodeType.Uri,
+    target: vscodeType.Uri,
+    moved: string[],
+    skipped: string[],
+  ): Promise<void> {
+    if (!(await pathExists(source))) {
+      return;
+    }
+
+    if (!(await pathExists(target))) {
+      await vscode.workspace.fs.rename(source, target, { overwrite: false });
+      moved.push(relativePathFromUri(workspaceRootUri, target));
+      return;
+    }
+
+    const stat = await vscode.workspace.fs.stat(source);
+
+    if ((stat.type & vscode.FileType.Directory) === 0) {
+      skipped.push(relativePathFromUri(workspaceRootUri, source));
+      return;
+    }
+
+    for (const [name] of await vscode.workspace.fs.readDirectory(source)) {
+      await moveEntry(
+        vscode.Uri.joinPath(source, name),
+        vscode.Uri.joinPath(target, name),
+        moved,
+        skipped,
+      );
+    }
+  }
+
+  const migrateLayoutCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.migrateLayout",
+    async () => {
+      try {
+        const confirmation = await vscode.window.showWarningMessage(
+          "Move the Dataverse config, solution source and local overrides into the dataverse/ folder? Existing files are left in place if a target already exists.",
+          { modal: true },
+          "Move Files",
+        );
+
+        if (confirmation !== "Move Files") {
+          return;
+        }
+
+        const dataverseUri = vscode.Uri.joinPath(workspaceRootUri, "dataverse");
+        await vscode.workspace.fs.createDirectory(dataverseUri);
+
+        const moved: string[] = [];
+        const skipped: string[] = [];
+        const moves: [string, string][] = [
+          ["dataverse.config.json", "dataverse/config.json"],
+          ["dataverse.solution.json", "dataverse/solution.json"],
+          ["solution.local.json", "dataverse/solution.local.json"],
+        ];
+
+        for (const [from, to] of moves) {
+          await moveEntry(
+            vscode.Uri.joinPath(workspaceRootUri, from),
+            vscode.Uri.joinPath(workspaceRootUri, to),
+            moved,
+            skipped,
+          );
+        }
+
+        const legacySolutionUri = vscode.Uri.joinPath(workspaceRootUri, "solution");
+
+        if (await pathExists(legacySolutionUri)) {
+          for (const [name] of await vscode.workspace.fs.readDirectory(legacySolutionUri)) {
+            const targetName = name === ".dataverse" ? ".state" : name;
+
+            await moveEntry(
+              vscode.Uri.joinPath(legacySolutionUri, name),
+              vscode.Uri.joinPath(dataverseUri, targetName),
+              moved,
+              skipped,
+            );
+          }
+        }
+
+        const legacySchemaUri = vscode.Uri.joinPath(workspaceRootUri, "dataverse.schema.json");
+        let legacySchemaDocument: ReturnType<typeof parseDataverseSchema> | undefined;
+
+        if (await pathExists(legacySchemaUri)) {
+          try {
+            const text = new TextDecoder().decode(
+              await vscode.workspace.fs.readFile(legacySchemaUri),
+            );
+            const document = parseDataverseSchema(text);
+            legacySchemaDocument = document;
+            const tablesUri = vscode.Uri.joinPath(dataverseUri, "tables");
+            await vscode.workspace.fs.createDirectory(tablesUri);
+
+            for (const table of document.tables) {
+              const tableUri = vscode.Uri.joinPath(tablesUri, `${slugify(table.name)}.json`);
+
+              if (await pathExists(tableUri)) {
+                skipped.push(relativePathFromUri(workspaceRootUri, tableUri));
+                continue;
+              }
+
+              await vscode.workspace.fs.writeFile(
+                tableUri,
+                new TextEncoder().encode(`${JSON.stringify(table, null, 2)}\n`),
+              );
+              moved.push(relativePathFromUri(workspaceRootUri, tableUri));
+            }
+
+            await vscode.workspace.fs.delete(legacySchemaUri);
+          } catch (error) {
+            skipped.push(
+              `dataverse.schema.json: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+
+        const solutionConfig = (await readSolutionConfig(vscode, workspaceRootUri)).config;
+
+        const migratedConfig = {
+          ...solutionConfig,
+          folder: "dataverse",
+          languageCode: legacySchemaDocument?.languageCode ?? solutionConfig.languageCode,
+          publisher: {
+            ...solutionConfig.publisher,
+            prefix: solutionConfig.publisher.prefix ?? legacySchemaDocument?.prefix,
+          },
+        };
+
+        if (solutionConfig.solution.length > 0) {
+          await writeSolutionConfig(vscode, workspaceRootUri, migratedConfig);
+        }
+
+        await scaffoldSolution(vscode, workspaceRootUri, migratedConfig);
+        await updateDataverseConfig(vscode, workspaceRootUri, {});
+
+        await vscode.window.showInformationMessage(
+          `Dataverse layout updated. ${moved.length} item(s) moved${skipped.length > 0 ? `, ${skipped.length} skipped (see Output)` : ""}.`,
+        );
+
+        if (skipped.length > 0) {
+          output.appendLine("");
+          output.appendLine("Migration skipped:");
+          for (const item of skipped) {
+            output.appendLine(`- ${item}`);
+          }
+          output.show(true);
+        }
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Dataverse layout migration failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  const initializeSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.initializeSolution",
+    async () => {
+      try {
+        const current = (await readSolutionConfig(vscode, workspaceRootUri)).config;
+        const solution =
+          current.solution.length > 0
+            ? current.solution
+            : await vscode.window.showInputBox({
+                title: "Initialize Dataverse solution",
+                prompt: "Solution unique name (letters, digits and underscores)",
+                value: "ContosoOps",
+              });
+
+        if (solution == null || solution.trim().length === 0) {
+          return;
+        }
+
+        const prefixInput =
+          current.publisher.prefix ??
+          (await vscode.window.showInputBox({
+            title: "Publisher prefix",
+            prompt: "Publisher customization prefix, for example new",
+            value: "new",
+          }));
+
+        if (prefixInput == null || prefixInput.trim().length === 0) {
+          return;
+        }
+
+        const config = {
+          ...solutionScaffoldConfig(
+            solution.trim(),
+            normalizePrefix(prefixInput).replace(/_$/, ""),
+          ),
+          folder: current.folder || "dataverse",
+        };
+        const dataverse = (await readDataverseConfig(vscode, workspaceRootUri)).config;
+        const client = new DataverseSolutionClient({
+          apiBaseUrl: config.apiBaseUrl ?? dataverse.apiBaseUrl,
+        });
+        const publisher = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Dataverse: creating publisher and solution…",
+            cancellable: false,
+          },
+          async () => {
+            const publisher = await client.ensurePublisher({
+              uniqueName: config.publisher.uniqueName ?? config.solution,
+              displayName: config.publisher.displayName,
+              prefix: config.publisher.prefix!,
+              optionValuePrefix: config.publisher.optionValuePrefix,
+            });
+            await client.ensureSolution({
+              uniqueName: config.solution,
+              displayName: config.publisher.displayName,
+              version: config.version,
+              publisherId: publisher.publisherid,
+            });
+            const solution = await client.getSolution(config.solution);
+
+            return {
+              ...publisher,
+              customizationprefix: solution?.publisherPrefix ?? publisher.customizationprefix,
+            };
+          },
+        );
+
+        const savedConfig = await updateSolutionConfig(vscode, workspaceRootUri, {
+          ...config,
+          publisher: {
+            ...config.publisher,
+            prefix: publisher.customizationprefix ?? config.publisher.prefix,
+          },
+        });
+
+        await scaffoldSolution(vscode, workspaceRootUri, savedConfig);
+        await updateDataverseConfig(vscode, workspaceRootUri, {});
+
+        await vscode.window.showInformationMessage(
+          `Dataverse solution "${config.solution}" is ready. Folder: ${config.folder}/.`,
+        );
+
+        await vscode.window.showTextDocument(solutionConfigPath(vscode, workspaceRootUri));
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Unable to initialize the Dataverse solution: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  const selectSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.selectSolution",
+    async () => {
+      try {
+        const config = await selectSolution();
+
+        if (config != null) {
+          await vscode.window.showInformationMessage(
+            `Dataverse solution set to "${config.solution}".`,
+          );
+        }
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Unable to select the Dataverse solution: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  const listSolutionsCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.listSolutions",
+    async () => {
+      const settings = (await readDataverseConfig(vscode, workspaceRootUri)).config;
+      const client = new DataverseSolutionClient({ apiBaseUrl: settings.apiBaseUrl });
+
+      return client.listSolutions();
+    },
+  );
+
+  const pullSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.pullSolution",
+    async (options?: string | boolean | { name?: string; force?: boolean }) => {
+      try {
+        let config = (await readSolutionConfig(vscode, workspaceRootUri)).config;
+        const force =
+          options === true ||
+          (typeof options === "object" && options != null && options.force === true);
+        const name =
+          typeof options === "string"
+            ? options
+            : typeof options === "object" && options != null
+              ? options.name
+              : undefined;
+
+        if (name != null && name.trim().length > 0) {
+          config = await updateSolutionConfig(vscode, workspaceRootUri, {
+            solution: name.trim(),
+          });
+        }
+
+        if (config.solution.trim().length === 0) {
+          config = (await selectSolution()) ?? config;
+        }
+
+        if (config.solution.trim().length === 0) {
+          return;
+        }
+
+        const result = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Dataverse: pulling ${config.solution}`,
+            cancellable: false,
+          },
+          (progress) =>
+            pullSolution(vscode, workspaceRootUri, config, {
+              force,
+              onProgress: (message) => progress.report({ message }),
+            }),
+        );
+
+        const conflictCount = result.conflicts.length;
+
+        if (conflictCount > 0) {
+          const action = await vscode.window.showWarningMessage(
+            `Pulled ${config.solution}, but ${conflictCount} local file(s) had changes and were left untouched. Re-run with force to overwrite them.`,
+            { modal: false },
+            "Force Pull",
+          );
+
+          if (action === "Force Pull") {
+            await vscode.commands.executeCommand("dataverseIde.dataverse.pullSolution", true);
+          }
+        } else {
+          await vscode.window.showInformationMessage(
+            `Pulled ${config.solution}: ${result.written.length} written, ${result.unchanged.length} unchanged.`,
+          );
+        }
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Dataverse solution pull failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  const planSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.planSolution",
+    async () => {
+      try {
+        const result = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Dataverse: planning solution…",
+            cancellable: false,
+          },
+          (progress) =>
+            runSolution(vscode, workspaceRootUri, {
+              mode: "plan",
+              onProgress: (message) => progress.report({ message }),
+            }),
+        );
+        const content = formatSolutionPlan(result, {
+          apiBaseUrl: solutionApiBaseUrl(result.config),
+        });
+
+        await showSolutionPlan(content);
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Dataverse solution plan failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  async function pushSolutionPaths(paths?: string[], force?: boolean): Promise<void> {
+    const planResult = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Dataverse: planning solution…",
+        cancellable: false,
+      },
+      (progress) =>
+        runSolution(vscode, workspaceRootUri, {
+          mode: "plan",
+          paths,
+          force,
+          onProgress: (message) => progress.report({ message }),
+        }),
+    );
+    const planContent = formatSolutionPlan(planResult, {
+      apiBaseUrl: solutionApiBaseUrl(planResult.config),
+    });
+
+    await showSolutionPlan(planContent);
+
+    if (planResult.plan.blockers.length > 0) {
+      await vscode.window.showErrorMessage(
+        `Dataverse solution has ${planResult.plan.blockers.length} blocker(s). Fix them before pushing.`,
+      );
+
+      return;
+    }
+
+    const creates = planResult.plan.items.filter((item) => item.action === "create").length;
+    const updates = planResult.plan.items.filter((item) => item.action === "update").length;
+
+    if (creates + updates === 0) {
+      await vscode.window.showInformationMessage(
+        "Dataverse solution is already up to date; nothing to push.",
+      );
+
+      return;
+    }
+
+    const confirmation = await vscode.window.showWarningMessage(
+      `Push ${creates} create(s) and ${updates} update(s) to ${planResult.config.solution} in ${solutionApiBaseUrl(planResult.config)}?`,
+      { modal: true },
+      "Push",
+    );
+
+    if (confirmation !== "Push") {
+      return;
+    }
+
+    const result = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Dataverse: pushing ${planResult.config.solution}`,
+        cancellable: false,
+      },
+      (progress) =>
+        runSolution(vscode, workspaceRootUri, {
+          mode: "push",
+          paths,
+          force,
+          onProgress: (message) => progress.report({ message }),
+        }),
+    );
+
+    const summary = formatApplyResult(
+      result.apply ?? { created: [], updated: [], skipped: [], failures: [] },
+    );
+
+    output.appendLine("");
+    output.appendLine(summary);
+    output.show(true);
+
+    if (result.apply != null && result.apply.failures.length > 0) {
+      await vscode.window.showErrorMessage(
+        `Dataverse solution push finished with ${result.apply.failures.length} failure(s). See Output.`,
+      );
+    } else {
+      await vscode.window.showInformationMessage(
+        `Dataverse solution pushed: ${result.apply?.created.length ?? 0} created, ${result.apply?.updated.length ?? 0} updated.`,
+      );
+    }
+  }
+
+  const pushSolutionCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.pushSolution",
+    async () => {
+      try {
+        await pushSolutionPaths();
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Dataverse solution push failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
+  const solutionPlanJsonCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.planSolutionJson",
+    async () => {
+      const result = await runSolution(vscode, workspaceRootUri, { mode: "plan" });
+
+      return {
+        solution: result.config.solution,
+        folder: result.config.folder,
+        items: result.plan.items,
+        blockers: result.plan.blockers,
+      };
+    },
+  );
+
+  const pushSolutionDirectCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.pushSolutionDirect",
+    async (options?: { paths?: string[]; force?: boolean }) => {
+      const plan = await runSolution(vscode, workspaceRootUri, {
+        mode: "plan",
+        paths: options?.paths,
+        force: options?.force,
+      });
+
+      if (plan.plan.blockers.length > 0) {
+        throw new Error(
+          `Solution plan has ${plan.plan.blockers.length} blocker(s): ${plan.plan.blockers
+            .map((blocker) => `${blocker.name} (${blocker.reason ?? "blocked"})`)
+            .join("; ")}`,
+        );
+      }
+
+      return runSolution(vscode, workspaceRootUri, {
+        mode: "push",
+        paths: options?.paths,
+        force: options?.force,
+      });
+    },
+  );
+
+  const pushSolutionComponentCommand = vscode.commands.registerCommand(
+    "dataverseIde.dataverse.pushSolutionComponent",
+    async (selection: unknown) => {
+      try {
+        const config = (await readSolutionConfig(vscode, workspaceRootUri)).config;
+        const folderUri = solutionFolderUri(vscode, workspaceRootUri, config);
+        const uris = toUris(selection);
+        const paths: string[] = [];
+
+        for (const uri of uris) {
+          if (!isWithinFolder(uri, folderUri)) {
+            continue;
+          }
+
+          const relative = relativePathFromUri(folderUri, uri);
+
+          const supported =
+            relative === "environment-variables.json" ||
+            relative === "connection-references.json" ||
+            relative.startsWith("tables/") ||
+            relative.startsWith("roles/") ||
+            relative.startsWith("flows/");
+
+          if (!relative.toLowerCase().endsWith(".json") || !supported) {
+            continue;
+          }
+
+          paths.push(`${config.folder}/${relative}`);
+        }
+
+        if (paths.length === 0) {
+          await vscode.window.showWarningMessage(
+            "Select a solution component JSON file (tables, roles or flows) first.",
+          );
+
+          return;
+        }
+
+        await pushSolutionPaths(paths);
+      } catch (error) {
+        await vscode.window.showErrorMessage(
+          `Dataverse solution component push failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
+  );
+
   const uploadConfiguredFilesCommand = vscode.commands.registerCommand(
     "dataverseIde.dataverse.uploadConfiguredFiles",
     async () => {
@@ -1591,6 +2420,17 @@ export async function installDataverseUploadExtension(
       previewSchemaCommand.dispose();
       provisionSchemaCommand.dispose();
       publishSchemaCommand.dispose();
+      openSolutionCommand.dispose();
+      migrateLayoutCommand.dispose();
+      initializeSolutionCommand.dispose();
+      selectSolutionCommand.dispose();
+      listSolutionsCommand.dispose();
+      pullSolutionCommand.dispose();
+      planSolutionCommand.dispose();
+      solutionPlanJsonCommand.dispose();
+      pushSolutionCommand.dispose();
+      pushSolutionDirectCommand.dispose();
+      pushSolutionComponentCommand.dispose();
 
       watchStatus.dispose();
 

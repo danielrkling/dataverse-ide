@@ -3,7 +3,7 @@
 The inbound half of the external-chat workflow. `flatten` turns the workspace into context
 for a chat; **Patch** turns the chat's reply back into file edits.
 
-Copy the chat response to the clipboard, run **Chat Patch: Apply from Clipboard** (or the
+Copy the chat response to the clipboard, run **Chat Bridge: Apply from Clipboard** (or the
 routing **Chat Bridge: Smart Paste**, `Ctrl+Alt+V` / `Cmd+Alt+V`), and the extension applies
 full files, unified diffs, SEARCH/REPLACE blocks, or Codex-style patches. The direct patch-only
 shortcut is `Ctrl+Alt+Shift+V` / `Cmd+Alt+Shift+V`. When something does not match, it produces
@@ -12,9 +12,8 @@ a report you can paste straight back into the chat.
 ## Quick start
 
 1. Flatten or otherwise give the chat the context it needs.
-2. Run **Chat Bridge: Copy Instructions** and paste the combined patch + READ instructions into
-   the chat once. **Chat Patch: Copy Chat Instructions** remains available for a patch-only
-   prompt.
+2. Run **Chat Bridge: Copy Instructions** and paste the combined patch + context instructions
+   into the chat once.
 3. Ask for the change. The default preset asks for one wrapped reply containing full files or
    per-file diffs; use the outer code block's Copy button (see below).
 4. Copy the whole reply.
@@ -204,19 +203,17 @@ survive copy operations which remove Markdown syntax.
 
 ## Commands
 
-| Command                                           | Purpose                                                               |
-| ------------------------------------------------- | --------------------------------------------------------------------- |
-| `Chat Patch: Apply from Clipboard`                | Parse and apply the clipboard content.                                |
-| `Chat Patch: Apply Selected Files from Clipboard` | Build the changes, then pick which files to write.                    |
-| `Chat Patch: Apply from Active Editor`            | Use the active editor buffer instead (clipboard fallback).            |
-| `Chat Patch: Preview Clipboard`                   | Compute the actual diffs and show them without writing files.         |
-| `Chat Patch: Copy Chat Instructions`              | Copy the instructions for the configured reply format.                |
-| `Chat Patch: Choose Reply Format`                 | Pick full files, unified diff, SEARCH/REPLACE, or compact full files. |
-| `Chat Patch: Copy Last Report`                    | Copy the latest apply report, including failed blocks and reasons.    |
-| `Chat Patch: Undo Last Apply`                     | Revert the most recent apply; repeat for older applies.               |
-| `Chat Patch: Redo Last Undo`                      | Re-apply the most recently undone batch.                              |
-| `Chat Patch: Show Apply History`                  | Open a summary of applied and redoable batches for this workspace.    |
-| `Chat Patch: New Patch Buffer`                    | Open an empty untitled editor for pasting a reply.                    |
+| Command                                            | Purpose                                                            |
+| -------------------------------------------------- | ------------------------------------------------------------------ |
+| `Chat Bridge: Apply from Clipboard`                | Parse and apply the clipboard content.                             |
+| `Chat Bridge: Apply Selected Files from Clipboard` | Build the changes, then pick which files to write.                 |
+| `Chat Bridge: Apply from Active Editor`            | Use the active editor buffer instead (clipboard fallback).         |
+| `Chat Bridge: Preview Clipboard`                   | Compute the actual diffs and show them without writing files.      |
+| `Chat Bridge: Copy Last Report`                    | Copy the latest apply report, including failed blocks and reasons. |
+| `Chat Bridge: Undo Last Apply`                     | Revert the most recent apply; repeat for older applies.            |
+| `Chat Bridge: Redo Last Undo`                      | Re-apply the most recently undone batch.                           |
+| `Chat Bridge: Show Apply History`                  | Open a summary of applied and redoable batches for this workspace. |
+| `Chat Bridge: New Patch Buffer`                    | Open an empty untitled editor for pasting a reply.                 |
 
 ## Settings
 
@@ -246,11 +243,11 @@ guard only runs for complete-file blocks.
 
 ## Preview and selective apply
 
-`Chat Patch: Preview Clipboard` reads the current files, applies the parsed edits in memory, and
+`Chat Bridge: Preview Clipboard` reads the current files, applies the parsed edits in memory, and
 opens a Markdown preview with a real unified diff for each file (`+`/`-` counts included). No
 files are written.
 
-`Chat Patch: Apply Selected Files from Clipboard` builds the same plan, then shows a multi-select
+`Chat Bridge: Apply Selected Files from Clipboard` builds the same plan, then shows a multi-select
 list of files. Uncheck anything the chat touched that you do not want to write. The list also
 shows the guard warning for each file. The plan is re-checked against the current file contents
 before writing, so a file edited while the picker was open fails instead of being overwritten.
@@ -313,7 +310,8 @@ chat can correct just that block without the token cost of another full-project 
 
 ## Output channel summary
 
-Every apply writes a structured block to **Output → Dataverse IDE: patch**:
+Every apply writes a structured block to **Output → Dataverse IDE: chat-bridge** (with a
+`[patch]` prefix):
 
 ````text
 [patch] ────────────────────────────────────────
@@ -331,12 +329,12 @@ Use **Copy Report** for the full failure blocks and raw patch text.
 
 ## Safety
 
-- Applied edits are normal workspace edits. `Chat Patch: Undo Last Apply` restores the most
-  recent batch; repeat it to walk further back, and use `Chat Patch: Redo Last Undo` to go
+- Applied edits are normal workspace edits. `Chat Bridge: Undo Last Apply` restores the most
+  recent batch; repeat it to walk further back, and use `Chat Bridge: Redo Last Undo` to go
   forward again.
 - The full-file guard catches placeholder lines and drastic shrink before writing. Use
-  `Chat Patch: Preview Clipboard` when you want to inspect the computed diff first.
-- `Chat Patch: Apply Selected Files from Clipboard` lets you exclude files the chat touched
+  `Chat Bridge: Preview Clipboard` when you want to inspect the computed diff first.
+- `Chat Bridge: Apply Selected Files from Clipboard` lets you exclude files the chat touched
   unnecessarily.
 - If a file changed after the apply, undo/redo asks before overwriting the newer changes.
 - With `allowAmbiguous` off, a short SEARCH that appears more than once fails instead of

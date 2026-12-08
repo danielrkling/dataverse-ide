@@ -5,8 +5,11 @@
  */
 import { strict as assert } from "node:assert";
 
-import { parseReadRequests } from "../src/extensions/bridge/protocol.ts";
-import { buildReadResponse } from "../src/extensions/bridge/read.ts";
+import {
+  parseContextRequests,
+  parseReadRequests,
+} from "../src/extensions/chat-bridge/bridge/protocol.ts";
+import { buildReadResponse } from "../src/extensions/chat-bridge/bridge/read.ts";
 
 type MockUri = {
   path: string;
@@ -23,6 +26,7 @@ const files = new Map<string, string>([
   ["/root/src/other.ts", "other\n"],
   ["/root/src/secret.pem", "private key\n"],
   ["/root/node_modules/pkg/README.md", "# Package\n\nDocs.\n"],
+  ["/root/node_modules/solid-js/README.md", "# solid-js\n"],
   ["/root/.env", "TOKEN=secret\n"],
   ["/root/.git/config", "[core]\n"],
 ]);
@@ -32,6 +36,7 @@ const directories = new Set([
   "/root/src",
   "/root/node_modules",
   "/root/node_modules/pkg",
+  "/root/node_modules/solid-js",
   "/root/.git",
 ]);
 
@@ -129,8 +134,10 @@ const options = {
   maxFiles: 10,
   maxTotalBytes: 100_000,
   maxFileBytes: 10_000,
+  maxSearchResults: 200,
   allowSecrets: false,
   exclude: [],
+  workspaceHandle: undefined,
 };
 
 // Exact file + line range + node_modules README + secret skips + .git exclusion.
@@ -166,7 +173,8 @@ node_modules/**/*.md
   assert.ok(result.content.includes("## `src/app.ts`"));
   assert.ok(result.content.includes("## `src/other.ts`"));
   assert.ok(result.content.includes("## `node_modules/pkg/README.md`"));
-  assert.equal(result.fileCount, 3);
+  assert.ok(result.content.includes("## `node_modules/solid-js/README.md`"));
+  assert.equal(result.fileCount, 4);
 }
 
 // A line-range request can read a file larger than the full-file limit.
@@ -185,6 +193,40 @@ src/big.ts:2-2
 
   assert.ok(result.content.includes("second"));
   assert.equal(result.fileCount, 1);
+}
+
+// A bare package name resolves its node_modules README.
+{
+  const parsed = parseContextRequests(`=== READ ===
+solid-js
+=== END READ ===`);
+
+  const result = await buildReadResponse(vscode, rootUri, parsed, options);
+
+  assert.ok(result.content.includes("## `node_modules/solid-js/README.md`"));
+  assert.ok(result.content.includes("# solid-js"));
+  assert.equal(result.fileCount, 1);
+}
+
+// LIST and SEARCH blocks are added to the same context response.
+{
+  const parsed = parseContextRequests(`=== LIST ===
+src
+=== END LIST ===
+
+=== SEARCH ===
+query: line
+include: src/**/*.ts
+=== END SEARCH ===`);
+
+  const result = await buildReadResponse(vscode, rootUri, parsed, options);
+
+  assert.ok(result.content.includes("## Directory `src`"));
+  assert.ok(result.content.includes("app.ts"));
+  assert.ok(result.content.includes("## Search `line`"));
+  assert.ok(result.content.includes("src/app.ts:1"));
+  assert.equal(result.listCount, 1);
+  assert.equal(result.searchCount, 1);
 }
 
 console.log("bridge read sanity checks passed.");

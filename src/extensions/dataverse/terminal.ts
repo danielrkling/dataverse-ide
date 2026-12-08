@@ -34,6 +34,13 @@ Commands:
   dataverse schema preview     show the schema plan
   dataverse schema provision   create missing tables and columns
   dataverse schema publish     publish schema tables
+  dataverse solution open      open dataverse.solution.json
+  dataverse solution init      create/scaffold the configured solution
+  dataverse solution select    choose a solution with a QuickPick
+  dataverse solution list [--json]   list visible solutions
+  dataverse solution pull [name] [--force]
+  dataverse solution plan [--json]
+  dataverse solution push [--yes] [--force] [path...]
   dataverse readme             open the Dataverse README in the Extensions view
 `;
 
@@ -174,6 +181,115 @@ export function registerDataverseTerminalCommands(
           }
 
           return error(`unknown schema action "${schemaAction}". Try \`dataverse --help\`.`);
+        }
+
+        if (subcommand === "solution") {
+          const [solutionAction, ...solutionArgs] = rest;
+
+          if (solutionAction == null || solutionAction === "open") {
+            await vscode.commands.executeCommand("dataverseIde.dataverse.openSolution");
+
+            return ok();
+          }
+
+          if (solutionAction === "init") {
+            await vscode.commands.executeCommand("dataverseIde.dataverse.initializeSolution");
+
+            return ok("dataverse: solution initialization started.\n");
+          }
+
+          if (solutionAction === "select") {
+            await vscode.commands.executeCommand("dataverseIde.dataverse.selectSolution");
+
+            return ok("dataverse: solution picker opened.\n");
+          }
+
+          if (solutionAction === "list") {
+            const solutions = await vscode.commands.executeCommand<
+              Array<{
+                uniquename: string;
+                friendlyname?: string;
+                version?: string;
+                ismanaged?: boolean;
+              }>
+            >("dataverseIde.dataverse.listSolutions");
+
+            if (solutionArgs.includes("--json")) {
+              return ok(`${JSON.stringify(solutions ?? [], null, 2)}\n`);
+            }
+
+            const lines = (solutions ?? []).map(
+              (solution) =>
+                `${solution.uniquename}\t${solution.friendlyname ?? ""}\t${solution.version ?? ""}\t${solution.ismanaged === true ? "managed" : "unmanaged"}`,
+            );
+
+            return ok(`${lines.join("\n")}${lines.length > 0 ? "\n" : ""}`);
+          }
+
+          if (solutionAction === "pull") {
+            const force = solutionArgs.includes("--force");
+            const name = solutionArgs.find((arg) => !arg.startsWith("--"));
+            await vscode.commands.executeCommand("dataverseIde.dataverse.pullSolution", {
+              name,
+              force,
+            });
+
+            return ok("dataverse: solution pull finished.\n");
+          }
+
+          if (solutionAction === "plan") {
+            if (solutionArgs.includes("--json")) {
+              const plan = await vscode.commands.executeCommand<unknown>(
+                "dataverseIde.dataverse.planSolutionJson",
+              );
+
+              return ok(`${JSON.stringify(plan, null, 2)}\n`);
+            }
+
+            await vscode.commands.executeCommand("dataverseIde.dataverse.planSolution");
+
+            return ok("dataverse: solution plan opened.\n");
+          }
+
+          if (solutionAction === "push") {
+            const yes = solutionArgs.includes("--yes");
+
+            if (yes) {
+              const paths = solutionArgs.filter((arg) => !arg.startsWith("--"));
+              const result = await vscode.commands.executeCommand<{
+                apply?: {
+                  created: string[];
+                  updated: string[];
+                  skipped: string[];
+                  failures: { item: string; message: string }[];
+                };
+              }>("dataverseIde.dataverse.pushSolutionDirect", {
+                paths,
+                force: solutionArgs.includes("--force"),
+              });
+              const failures = result?.apply?.failures.length ?? 0;
+
+              if (failures > 0) {
+                return {
+                  stdout: `dataverse: solution push finished with ${failures} failure(s).\n`,
+                  stderr: `${(result?.apply?.failures ?? [])
+                    .map((failure) => `${failure.item}: ${failure.message}`)
+                    .join("\n")}\n`,
+                  exitCode: 1,
+                };
+              }
+
+              return ok(
+                `dataverse: solution push finished (${result?.apply?.created.length ?? 0} created, ${result?.apply?.updated.length ?? 0} updated).\n`,
+              );
+            }
+
+            await vscode.commands.executeCommand("dataverseIde.dataverse.pushSolution");
+
+            return ok("dataverse: solution push finished.\n");
+          }
+
+          return error(`unknown solution action "${solutionAction}". Try \`dataverse --help\`.`);
         }
 
         if (subcommand === "readme" || subcommand === "guide") {

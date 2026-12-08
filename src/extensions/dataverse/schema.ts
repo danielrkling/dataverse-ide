@@ -27,6 +27,10 @@ export const DATAVERSE_COLUMN_TYPES = [
 
 export type DataverseColumnType = (typeof DATAVERSE_COLUMN_TYPES)[number];
 
+export const DATAVERSE_SYNC_MODES = ["create-only", "additive", "replace"] as const;
+
+export type DataverseSyncMode = (typeof DATAVERSE_SYNC_MODES)[number];
+
 const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 const nameSchema = v.pipe(
@@ -58,9 +62,10 @@ const optionSchema = v.strictObject({
   value: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
 });
 
-const columnSchema = v.strictObject({
+export const DATAVERSE_COLUMN_SCHEMA = v.strictObject({
   name: nameSchema,
   type: v.picklist(DATAVERSE_COLUMN_TYPES),
+  sync: v.optional(v.picklist(DATAVERSE_SYNC_MODES)),
   displayName: optionalTextSchema,
   description: optionalTextSchema,
   required: v.optional(v.boolean(), false),
@@ -87,14 +92,15 @@ const primaryNameSchema = v.strictObject({
   autoNumberFormat: optionalTextSchema,
 });
 
-const tableSchema = v.strictObject({
+export const DATAVERSE_TABLE_SCHEMA = v.strictObject({
   name: nameSchema,
   displayName: optionalTextSchema,
   displayCollectionName: optionalTextSchema,
   description: optionalTextSchema,
   ownership: v.optional(v.picklist(["UserOwned", "OrganizationOwned"] as const), "UserOwned"),
+  sync: v.optional(v.picklist(DATAVERSE_SYNC_MODES)),
   primaryName: v.optional(primaryNameSchema, { name: "name", maxLength: 200 }),
-  columns: v.optional(v.array(columnSchema), []),
+  columns: v.optional(v.array(DATAVERSE_COLUMN_SCHEMA), []),
 });
 
 /** Valibot schema for dataverse.schema.json. */
@@ -102,12 +108,12 @@ export const DATAVERSE_SCHEMA_SCHEMA = v.strictObject({
   prefix: optionalTextSchema,
   solution: optionalTextSchema,
   languageCode: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1)), 1033),
-  tables: v.optional(v.array(tableSchema), []),
+  tables: v.optional(v.array(DATAVERSE_TABLE_SCHEMA), []),
 });
 
 export type DataverseSchemaDocument = v.InferOutput<typeof DATAVERSE_SCHEMA_SCHEMA>;
-export type DataverseTableSpec = v.InferOutput<typeof tableSchema>;
-export type DataverseColumnSpec = v.InferOutput<typeof columnSchema>;
+export type DataverseTableSpec = v.InferOutput<typeof DATAVERSE_TABLE_SCHEMA>;
+export type DataverseColumnSpec = v.InferOutput<typeof DATAVERSE_COLUMN_SCHEMA>;
 
 export type ResolvedPrimaryName = {
   name: string;
@@ -135,11 +141,12 @@ export type ResolvedColumn = {
   trueLabel?: string;
   falseLabel?: string;
   defaultValue?: boolean;
-  options: { label: string; value: number }[];
+  options: { label: string; value: number; explicit?: boolean }[];
   target?: string;
   targetLogicalName?: string;
   relationshipName?: string;
   autoNumberFormat?: string;
+  sync?: DataverseSyncMode;
 };
 
 export type ResolvedTable = {
@@ -152,6 +159,7 @@ export type ResolvedTable = {
   ownership: "UserOwned" | "OrganizationOwned";
   primaryName: ResolvedPrimaryName;
   columns: ResolvedColumn[];
+  sync?: DataverseSyncMode;
 };
 
 export type ResolvedSchema = {
@@ -242,11 +250,14 @@ export function parseDataverseSchema(text: string): DataverseSchemaDocument {
   return result.output;
 }
 
-function resolveOptions(column: DataverseColumnSpec): { label: string; value: number }[] {
+function resolveOptions(
+  column: DataverseColumnSpec,
+): { label: string; value: number; explicit?: boolean }[] {
   const base = column.optionSetBase ?? 100000000;
   const seen = new Set<number>();
 
   return column.options.map((option, index) => {
+    const explicit = option.value != null;
     const value = option.value ?? base + index;
 
     if (seen.has(value)) {
@@ -257,7 +268,7 @@ function resolveOptions(column: DataverseColumnSpec): { label: string; value: nu
 
     seen.add(value);
 
-    return { label: option.label.trim(), value };
+    return { label: option.label.trim(), value, explicit };
   });
 }
 
@@ -412,6 +423,7 @@ function resolveColumn(column: DataverseColumnSpec, prefix: string): ResolvedCol
     target: column.target,
     relationshipName: column.relationshipName,
     autoNumberFormat: column.autoNumberFormat,
+    sync: column.sync,
   };
 }
 
@@ -477,6 +489,7 @@ function resolveTable(table: DataverseTableSpec, prefix: string): ResolvedTable 
     displayCollectionName: table.displayCollectionName ?? `${displayName}s`,
     description: table.description,
     ownership: table.ownership,
+    sync: table.sync,
     primaryName: {
       name: primaryShortName,
       logicalName: primaryLogicalName,

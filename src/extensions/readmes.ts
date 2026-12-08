@@ -1,14 +1,12 @@
 import aiChat from "./ai-chat/README.md?raw";
-import bridge from "./bridge/README.md?raw";
+import chatBridge from "./chat-bridge/README.md?raw";
 import dataverse from "./dataverse/README.md?raw";
 import esbuild from "./esbuild/README.md?raw";
-import flatten from "./flatten/README.md?raw";
 import git from "./git/README.md?raw";
 import gitlab from "./gitlab/README.md?raw";
 import html from "./html/README.md?raw";
 import nodeRuntime from "./node-runtime/README.md?raw";
 import npm from "./npm/README.md?raw";
-import patch from "./patch/README.md?raw";
 import proxy from "./proxy/README.md?raw";
 import tailwind from "./tailwind/README.md?raw";
 import terminal from "./terminal/README.md?raw";
@@ -34,9 +32,7 @@ export const extensionReadmes: Record<string, string> = {
   npm,
   gitlab,
   tailwind,
-  flatten,
-  patch,
-  bridge,
+  "chat-bridge": chatBridge,
   welcome,
   "ai-chat": aiChat,
   vsix,

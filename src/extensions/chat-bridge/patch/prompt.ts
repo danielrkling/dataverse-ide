@@ -108,7 +108,9 @@ If a diff is not practical, complete replacement files also work:
 ${FULL_FILE_EXAMPLE}`;
 
     case "wrapped":
-      return `When you change files, wrap the entire patch in one four-backtick markdown block. Inside it, give each changed file a ### File heading followed by either the complete file or a per-file unified diff:
+      return `# Changing Files
+
+When you change files, wrap the entire patch in one four-backtick markdown block. Inside it, give each changed file a ### File heading followed by either the complete file or a per-file unified diff:
 
 \`\`\`\`markdown
 ### File: path/to/file.ts
@@ -127,13 +129,14 @@ ${FULL_FILE_EXAMPLE}`;
 \`\`\`\`
 
 Rules:
-- Prefer a complete file when making more than a few changes. Use a diff when the file is too large to reproduce reliably, or when a small change makes the diff clearly cheaper.
-- Only include files that actually change. Do not repeat unchanged files.
-- A full-file block must contain the complete file: no "...", no skipped sections, no placeholders.
-- A diff block must use the same workspace-relative path in the heading and in the ---/+++ headers.
-- Use three-backtick fences inside the outer four-backtick block.
-- To delete a file, put "### Delete File: path/to/file.ts" inside the outer block instead of a fenced block.
-- I copy it with the code block's Copy button.`;
+
+* Prefer a complete file when making more than a few changes. Use a diff when the file is too large to reproduce reliably, or when a small change makes the diff clearly cheaper.
+* Only include files that actually change. Do not repeat unchanged files.
+* A full-file block must contain the complete file: no "...", no skipped sections, no placeholders.
+* A diff block must use the same workspace-relative path in the heading and in the ---/+++ headers.
+* Use three-backtick fences inside the outer four-backtick block.
+* To delete a file, put "### Delete File: path/to/file.ts" inside the outer block instead of a fenced block.
+* I copy it with the code block's Copy button.`;
 
     case "nofence":
       return `When you change files, output each changed file between explicit file markers, without Markdown code fences:

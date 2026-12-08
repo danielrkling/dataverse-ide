@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 
 import { registerDataverseTerminalCommands } from "../src/extensions/dataverse/terminal.ts";
-import { registerFlattenTerminalCommands } from "../src/extensions/flatten/terminal.ts";
+import { registerFlattenTerminalCommands } from "../src/extensions/chat-bridge/flatten/terminal.ts";
 import { registerTailwindTerminalCommands } from "../src/extensions/tailwind/terminal.ts";
 import { getTerminalCommandContributions } from "../src/extensions/terminal/registry.ts";
 import type { CommandContext } from "just-bash";

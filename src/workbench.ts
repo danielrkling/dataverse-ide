@@ -371,7 +371,7 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
     configurationDefaults: {
       "workbench.colorTheme": "Default Dark Modern",
       "workbench.iconTheme": "vs-seti",
-      "window.title": "Dataverse IDE${separator}${dirty}${activeEditorShort}",
+      "window.title": "${folderName}${separator}${dirty}${activeEditorShort}",
 
       /*
        * The web workbench defaults to the compact menu (hamburger in the

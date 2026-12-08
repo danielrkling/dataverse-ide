@@ -322,32 +322,41 @@ export function formatSchemaPlan(plan: SchemaPlan, context: SchemaPlanContext): 
     return lines.join("\n");
   }
 
-  lines.push("```diff");
+  const visibleItems = plan.items.filter((item) => item.action !== "skip");
+  const hiddenSkips = plan.items.length - visibleItems.length;
 
-  for (const item of plan.items) {
-    const symbol = actionSymbol(item.action);
-    const indent = item.kind === "table" ? "" : "  ";
-    const name = item.kind === "table" ? item.table : (item.column ?? "");
-    const reason = item.reason == null ? "" : ` — ${item.reason}`;
+  if (visibleItems.length === 0) {
+    lines.push("_No changes. The organisation already matches the declared schema._");
+  } else {
+    lines.push("```diff");
 
-    lines.push(
-      `${symbol} ${indent}${kindLabel(item.kind)} ${name} — ${item.label} (${item.action}${reason})`,
-    );
+    for (const item of visibleItems) {
+      const symbol = actionSymbol(item.action);
+      const indent = item.kind === "table" ? "" : "  ";
+      const name = item.kind === "table" ? item.table : (item.column ?? "");
+      const reason = item.reason == null ? "" : ` — ${item.reason}`;
+
+      lines.push(
+        `${symbol} ${indent}${kindLabel(item.kind)} ${name} — ${item.label} (${item.action}${reason})`,
+      );
+    }
+
+    lines.push("```");
   }
 
-  lines.push("```");
+  if (hiddenSkips > 0) {
+    lines.push("");
+    lines.push(`_${hiddenSkips} unchanged item(s) hidden._`);
+  }
+
   lines.push("");
 
   if (plan.conflicts > 0) {
     lines.push(
       "**Conflicts block provisioning.** Delete the existing table or column in Dataverse, or change the schema file, then run the plan again.",
     );
-  } else if (plan.tableCreates + plan.columnCreates + plan.lookupCreates === 0) {
-    lines.push("**Nothing to create.** The organisation already matches the declared schema.");
-  } else {
-    lines.push(
-      "Run `Dataverse: Provision Schema (Create Only)` to create the items marked `+`. Nothing marked `=` or `!` is touched.",
-    );
+  } else if (visibleItems.length > 0) {
+    lines.push("Run `Dataverse: Provision Schema (Create Only)` to create the items marked `+`.");
   }
 
   return lines.join("\n");

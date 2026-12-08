@@ -80,6 +80,11 @@ command palette.
 | `Git: Forget Stored Remote Credentials`                     | Clears the cached token for a host.                            |
 | `Git: Add to .gitignore`                                    | Appends a path to `.gitignore`.                                |
 
+Long-running actions show a progress notification in the workbench — clone, fetch, pull,
+push and sync, plus local work such as refreshing status, staging or discarding large change
+sets, committing, switching or merging branches, applying stashes, and checking out or
+restoring revisions. Status refreshes triggered automatically by file saves stay quiet.
+
 ## Settings
 
 | Setting                             | Default | Notes                                                                                          |

@@ -2,6 +2,7 @@ import { createHighlighter } from "@tanstack/highlight/core";
 import { createTanStackMarkdownHighlighter } from "@tanstack/highlight/markdown";
 import { css } from "@tanstack/highlight/languages/css";
 import { csharp } from "@tanstack/highlight/languages/csharp";
+import { diff } from "@tanstack/highlight/languages/diff";
 import { html } from "@tanstack/highlight/languages/html";
 import { js } from "@tanstack/highlight/languages/js";
 import { json } from "@tanstack/highlight/languages/json";
@@ -556,7 +557,22 @@ function prettyArguments(raw: string): string {
 }
 
 const markdownHighlighter = createHighlighter({
-  languages: [ts, tsx, js, jsx, json, html, css, shell, csharp, powershell, sql, yaml, markdown],
+  languages: [
+    ts,
+    tsx,
+    js,
+    jsx,
+    json,
+    html,
+    css,
+    shell,
+    csharp,
+    powershell,
+    sql,
+    yaml,
+    markdown,
+    diff,
+  ],
 });
 const codeHighlighter = createTanStackMarkdownHighlighter(markdownHighlighter);
 const MARKDOWN_OPTIONS = {

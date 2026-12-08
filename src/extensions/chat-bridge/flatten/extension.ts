@@ -1,6 +1,6 @@
 import type * as vscodeType from "vscode";
 
-import { contributeExtensionManifest } from "../api.js";
+import { contributeExtensionManifest } from "../../api.js";
 
 import { createGlobMatcher, globBaseSegments, globStartsInside, isGlobPattern } from "./glob.js";
 
@@ -18,11 +18,13 @@ import {
   type OutputTarget,
 } from "./config.js";
 
-import { ensureWorkspaceDirectory } from "../../workspace/workspaceFs.js";
+import { ensureWorkspaceDirectory } from "../../../workspace/workspaceFs.js";
+
+import { recordKnownFile } from "../freshness.js";
 
 import { registerFlattenTerminalCommands } from "./terminal.js";
 
-import type { ExtensionContext, IdeExtension } from "../api.js";
+import type { ExtensionContext, IdeExtension } from "../../api.js";
 
 /*
  * Flatten extension: combine selected files into a single markdown
@@ -1184,219 +1186,225 @@ async function runConfiguredFlatten(
   return { mode, configuration: selected.key, files: result.included, path };
 }
 
+export const MANIFEST = {
+  id: "flatten",
+  displayName: "Dataverse IDE Flatten",
+  description: "Combine selected or configured files into a single markdown document.",
+  commands: [
+    {
+      command: COMMAND_FLATTEN_SELECTED,
+      title: "Chat Bridge: Flatten Selected Files",
+    },
+    {
+      command: COMMAND_FLATTEN_CONFIGURED,
+      title: "Chat Bridge: Flatten Configured Files",
+    },
+    {
+      command: COMMAND_FLATTEN_COPY_CONFIGURED,
+      title: "Chat Bridge: Copy Configured Flatten",
+    },
+  ],
+  configuration: {
+    title: "Dataverse IDE Flatten",
+    properties: {
+      [`${CONFIG_SECTION}.${SETTING_NAME}`]: {
+        type: "string",
+        default: DEFAULT_CONFIGURED_NAME,
+        scope: "window",
+        markdownDescription:
+          "Output path used by `Flatten: Combine Configured Files into Markdown`, relative " +
+          "to `dataverseIde.flatten.outputDirectory`. The path may contain folders, which " +
+          "are created as needed, and the extension is kept as written. `.md` is appended " +
+          "when the name has no extension. The file is replaced on each run. " +
+          "Example: `context/src.txt`.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_INCLUDE}`]: {
+        type: "array",
+        items: { type: "string" },
+        default: [],
+        scope: "window",
+        markdownDescription:
+          "Workspace-relative files, folders and glob patterns included by " +
+          "`Flatten: Combine Configured Files into Markdown`. Folders are expanded " +
+          "recursively; `.git`, `_git`, `node_modules`, `.ide-build` and `dist` are skipped unless " +
+          "a glob starts inside them. Globs use picomatch syntax (`*`, `**`, `?`, " +
+          '`{a,b}`, `[...]`). Example: `["src", "node_modules/**/*.{md,d.ts}"]`.',
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_EXCLUDE}`]: {
+        type: "array",
+        items: { type: "string" },
+        default: [],
+        scope: "window",
+        markdownDescription:
+          "Glob patterns skipped while expanding selected folders and includes, matched " +
+          "against workspace-relative paths. Useful for generated or noisy files such as " +
+          '`["**/*.map", "**/*.min.*", "**/package-lock.json"]`. Explicitly selected ' +
+          "files are always included.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_MAX_FILE_BYTES}`]: {
+        type: "number",
+        default: DEFAULT_MAX_FILE_BYTES,
+        minimum: 0,
+        scope: "window",
+        markdownDescription:
+          "Files larger than this many bytes are replaced by a short note instead of " +
+          "having their full text embedded. Prevents a single minified or generated file " +
+          "from filling the bundle. Set to `0` for no limit.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_OUTPUT_DIRECTORY}`]: {
+        type: "string",
+        default: "",
+        scope: "window",
+        markdownDescription:
+          "Workspace-relative folder where bundles are written. Empty writes to the " +
+          "workspace root. Missing folders are created, and `.`/`..` segments are ignored. " +
+          "`name`/`selectionName` may add subfolders below this base. Example: `.flatten`.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_INCLUDE_HIDDEN}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Include dotfiles and dot-folders when expanding a selected folder or a glob " +
+          "include. Explicitly selected paths are always included.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_HEADER}`]: {
+        type: "boolean",
+        default: true,
+        scope: "window",
+        markdownDescription:
+          "Write the generated title and timestamp at the top of the bundle. Disable for " +
+          "reproducible output that diffs cleanly between runs.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_LINE_NUMBERS}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "Prefix every bundled line with its line number. Handy when the bundle is chat " +
+          "context you want to refer to by line, but the numbers become part of the code " +
+          "text, so leave this off when the model should copy code verbatim.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_MANIFEST}`]: {
+        type: "boolean",
+        default: false,
+        scope: "window",
+        markdownDescription:
+          "Add a `## Files` summary listing each bundled path, line count and size before " +
+          "the file sections. Useful when a chat client may truncate the bundle.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}`]: {
+        type: "object",
+        default: {},
+        scope: "window",
+        additionalProperties: {
+          type: "object",
+          properties: {
+            include: {
+              type: "array",
+              items: { type: "string" },
+              markdownDescription: "Workspace-relative files, folders and glob patterns.",
+            },
+            exclude: {
+              type: "array",
+              items: { type: "string" },
+              markdownDescription:
+                "Glob patterns skipped while expanding folders and globs. Replaces the " +
+                "top-level exclude list when present.",
+            },
+            name: {
+              type: "string",
+              markdownDescription:
+                "Output path relative to `outputDirectory`; folders are created and the " +
+                "extension is preserved. Defaults to the configuration name.",
+            },
+            outputDirectory: {
+              type: "string",
+              markdownDescription:
+                "Workspace-relative output folder. Overrides the top-level value; use an " +
+                "empty string to write from the workspace root.",
+            },
+            maxFileBytes: { type: "number", minimum: 0 },
+            includeHidden: { type: "boolean" },
+            header: { type: "boolean" },
+            lineNumbers: { type: "boolean" },
+            manifest: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+        markdownDescription:
+          "Named configurations keyed by name. Each entry overrides the matching top-level " +
+          "`dataverseIde.flatten.*` setting; omitted keys are inherited. `include` and " +
+          "`exclude` replace the top-level lists rather than appending to them. " +
+          "Run one with `flatten --config <name>` or pick it from the configured-files " +
+          'command. Example: `{ "context": { "name": "context/src.txt", ' +
+          '"include": ["src"] } }`.',
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}`]: {
+        type: "string",
+        default: "",
+        scope: "window",
+        markdownDescription:
+          "Named configuration used by `flatten --configured` and other non-interactive " +
+          "runs. Leave empty to use the single named configuration automatically, or the " +
+          "top-level settings when no named configurations exist. The command palette " +
+          "shows a picker whenever more than one configuration is available.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_SELECTION_NAME}`]: {
+        type: "string",
+        default: "",
+        scope: "window",
+        markdownDescription:
+          "Output name template for `Flatten: Combine Selected Files into Markdown`. " +
+          "Tokens: `${slug}` (selected folder slug), `${n}` (auto-incrementing number), " +
+          "`${date}` (`YYYY-MM-DD`) and `${ext}` (from `selectionExtension`). The path is " +
+          "relative to `outputDirectory`, may contain folders, and keeps its extension; " +
+          "`.md` is appended when omitted. Without `${n}` the file is replaced each run. " +
+          "Leave empty for the legacy `#<folders>#<n>.md` names.",
+      },
+
+      [`${CONFIG_SECTION}.${SETTING_SELECTION_EXTENSION}`]: {
+        type: "string",
+        default: DEFAULT_SELECTION_EXTENSION,
+        scope: "window",
+        markdownDescription:
+          "Extension used by the `${ext}` token in `dataverseIde.flatten.selectionName`. " +
+          "Do not include the dot. Example: `txt`.",
+      },
+    },
+  },
+  menus: [
+    {
+      menu: "explorer/context",
+      command: COMMAND_FLATTEN_SELECTED,
+      group: "dataverse@70",
+    },
+  ],
+} satisfies Parameters<typeof contributeExtensionManifest>[0];
+
 export default {
   id: "flatten",
 
-  async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
+  async activate(
+    context: ExtensionContext,
+    options: { skipManifest?: boolean } = {},
+  ): Promise<vscodeType.Disposable | void> {
     const { vscode, outputChannel } = context;
 
-    await contributeExtensionManifest({
-      id: "flatten",
-      displayName: "Dataverse IDE Flatten",
-      description: "Combine selected or configured files into a single markdown document.",
-      commands: [
-        {
-          command: COMMAND_FLATTEN_SELECTED,
-          title: "Flatten: Combine Selected Files into Markdown",
-        },
-        {
-          command: COMMAND_FLATTEN_CONFIGURED,
-          title: "Flatten: Combine Configured Files into Markdown",
-        },
-        {
-          command: COMMAND_FLATTEN_COPY_CONFIGURED,
-          title: "Flatten: Copy Configured Files to Clipboard",
-        },
-      ],
-      configuration: {
-        title: "Dataverse IDE Flatten",
-        properties: {
-          [`${CONFIG_SECTION}.${SETTING_NAME}`]: {
-            type: "string",
-            default: DEFAULT_CONFIGURED_NAME,
-            scope: "window",
-            markdownDescription:
-              "Output path used by `Flatten: Combine Configured Files into Markdown`, relative " +
-              "to `dataverseIde.flatten.outputDirectory`. The path may contain folders, which " +
-              "are created as needed, and the extension is kept as written. `.md` is appended " +
-              "when the name has no extension. The file is replaced on each run. " +
-              "Example: `context/src.txt`.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_INCLUDE}`]: {
-            type: "array",
-            items: { type: "string" },
-            default: [],
-            scope: "window",
-            markdownDescription:
-              "Workspace-relative files, folders and glob patterns included by " +
-              "`Flatten: Combine Configured Files into Markdown`. Folders are expanded " +
-              "recursively; `.git`, `_git`, `node_modules`, `.ide-build` and `dist` are skipped unless " +
-              "a glob starts inside them. Globs use picomatch syntax (`*`, `**`, `?`, " +
-              '`{a,b}`, `[...]`). Example: `["src", "node_modules/**/*.{md,d.ts}"]`.',
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_EXCLUDE}`]: {
-            type: "array",
-            items: { type: "string" },
-            default: [],
-            scope: "window",
-            markdownDescription:
-              "Glob patterns skipped while expanding selected folders and includes, matched " +
-              "against workspace-relative paths. Useful for generated or noisy files such as " +
-              '`["**/*.map", "**/*.min.*", "**/package-lock.json"]`. Explicitly selected ' +
-              "files are always included.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_MAX_FILE_BYTES}`]: {
-            type: "number",
-            default: DEFAULT_MAX_FILE_BYTES,
-            minimum: 0,
-            scope: "window",
-            markdownDescription:
-              "Files larger than this many bytes are replaced by a short note instead of " +
-              "having their full text embedded. Prevents a single minified or generated file " +
-              "from filling the bundle. Set to `0` for no limit.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_OUTPUT_DIRECTORY}`]: {
-            type: "string",
-            default: "",
-            scope: "window",
-            markdownDescription:
-              "Workspace-relative folder where bundles are written. Empty writes to the " +
-              "workspace root. Missing folders are created, and `.`/`..` segments are ignored. " +
-              "`name`/`selectionName` may add subfolders below this base. Example: `.flatten`.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_INCLUDE_HIDDEN}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "Include dotfiles and dot-folders when expanding a selected folder or a glob " +
-              "include. Explicitly selected paths are always included.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_HEADER}`]: {
-            type: "boolean",
-            default: true,
-            scope: "window",
-            markdownDescription:
-              "Write the generated title and timestamp at the top of the bundle. Disable for " +
-              "reproducible output that diffs cleanly between runs.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_LINE_NUMBERS}`]: {
-            type: "boolean",
-            default: false,
-            scope: "window",
-            markdownDescription:
-              "Prefix every bundled line with its line number. Handy when the bundle is chat " +
-              "context you want to refer to by line, but the numbers become part of the code " +
-              "text, so leave this off when the model should copy code verbatim.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_MANIFEST}`]: {
-            type: "boolean",
-            default: false,
-            scope: "window",
-            markdownDescription:
-              "Add a `## Files` summary listing each bundled path, line count and size before " +
-              "the file sections. Useful when a chat client may truncate the bundle.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_CONFIGURATIONS}`]: {
-            type: "object",
-            default: {},
-            scope: "window",
-            additionalProperties: {
-              type: "object",
-              properties: {
-                include: {
-                  type: "array",
-                  items: { type: "string" },
-                  markdownDescription: "Workspace-relative files, folders and glob patterns.",
-                },
-                exclude: {
-                  type: "array",
-                  items: { type: "string" },
-                  markdownDescription:
-                    "Glob patterns skipped while expanding folders and globs. Replaces the " +
-                    "top-level exclude list when present.",
-                },
-                name: {
-                  type: "string",
-                  markdownDescription:
-                    "Output path relative to `outputDirectory`; folders are created and the " +
-                    "extension is preserved. Defaults to the configuration name.",
-                },
-                outputDirectory: {
-                  type: "string",
-                  markdownDescription:
-                    "Workspace-relative output folder. Overrides the top-level value; use an " +
-                    "empty string to write from the workspace root.",
-                },
-                maxFileBytes: { type: "number", minimum: 0 },
-                includeHidden: { type: "boolean" },
-                header: { type: "boolean" },
-                lineNumbers: { type: "boolean" },
-                manifest: { type: "boolean" },
-              },
-              additionalProperties: false,
-            },
-            markdownDescription:
-              "Named configurations keyed by name. Each entry overrides the matching top-level " +
-              "`dataverseIde.flatten.*` setting; omitted keys are inherited. `include` and " +
-              "`exclude` replace the top-level lists rather than appending to them. " +
-              "Run one with `flatten --config <name>` or pick it from the configured-files " +
-              'command. Example: `{ "context": { "name": "context/src.txt", ' +
-              '"include": ["src"] } }`.',
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_DEFAULT_CONFIGURATION}`]: {
-            type: "string",
-            default: "",
-            scope: "window",
-            markdownDescription:
-              "Named configuration used by `flatten --configured` and other non-interactive " +
-              "runs. Leave empty to use the single named configuration automatically, or the " +
-              "top-level settings when no named configurations exist. The command palette " +
-              "shows a picker whenever more than one configuration is available.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_SELECTION_NAME}`]: {
-            type: "string",
-            default: "",
-            scope: "window",
-            markdownDescription:
-              "Output name template for `Flatten: Combine Selected Files into Markdown`. " +
-              "Tokens: `${slug}` (selected folder slug), `${n}` (auto-incrementing number), " +
-              "`${date}` (`YYYY-MM-DD`) and `${ext}` (from `selectionExtension`). The path is " +
-              "relative to `outputDirectory`, may contain folders, and keeps its extension; " +
-              "`.md` is appended when omitted. Without `${n}` the file is replaced each run. " +
-              "Leave empty for the legacy `#<folders>#<n>.md` names.",
-          },
-
-          [`${CONFIG_SECTION}.${SETTING_SELECTION_EXTENSION}`]: {
-            type: "string",
-            default: DEFAULT_SELECTION_EXTENSION,
-            scope: "window",
-            markdownDescription:
-              "Extension used by the `${ext}` token in `dataverseIde.flatten.selectionName`. " +
-              "Do not include the dot. Example: `txt`.",
-          },
-        },
-      },
-      menus: [
-        {
-          menu: "explorer/context",
-          command: COMMAND_FLATTEN_SELECTED,
-          group: "dataverse@70",
-        },
-      ],
-      readme: true,
-    });
+    if (!options?.skipManifest) {
+      await contributeExtensionManifest(MANIFEST);
+    }
 
     const flattenCommand = vscode.commands.registerCommand(
       COMMAND_FLATTEN_SELECTED,
@@ -1591,7 +1599,11 @@ async function readSection(
       };
     }
 
-    const text = new TextDecoder().decode(bytes).replace(/\s+$/, "");
+    const rawText = new TextDecoder().decode(bytes);
+
+    recordKnownFile(relativePath, rawText);
+
+    const text = rawText.replace(/\s+$/, "");
     const lines = text === "" ? 0 : text.split(/\r\n|\r|\n/).length;
     const body = settings.lineNumbers ? withLineNumbers(text) : text;
 

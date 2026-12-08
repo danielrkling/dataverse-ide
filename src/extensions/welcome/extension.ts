@@ -162,7 +162,7 @@ const SECTIONS: WelcomeSection[] = [
             primary: true,
           },
           {
-            label: "Open dataverse.config.json",
+            label: "Open dataverse/config.json",
             command: "dataverseIde.dataverse.openConfig",
           },
         ],
@@ -180,8 +180,34 @@ const SECTIONS: WelcomeSection[] = [
             primary: true,
           },
           {
-            label: "Open dataverse.schema.json",
+            label: "Open Legacy Schema",
             command: "dataverseIde.dataverse.openSchema",
+          },
+        ],
+      },
+      {
+        title: "Solution source provisioning",
+        description:
+          "Pull a solution into small table, role and cloud-flow files, edit them with AI assistance, then plan and push only what changed. One file per component keeps diffs reviewable.",
+        icon: "cloud-download",
+        readme: "dataverse",
+        actions: [
+          {
+            label: "Select Solution…",
+            command: "dataverseIde.dataverse.selectSolution",
+          },
+          {
+            label: "Pull Solution",
+            command: "dataverseIde.dataverse.pullSolution",
+            primary: true,
+          },
+          {
+            label: "Plan Solution",
+            command: "dataverseIde.dataverse.planSolution",
+          },
+          {
+            label: "Push Solution",
+            command: "dataverseIde.dataverse.pushSolution",
           },
         ],
       },
@@ -382,81 +408,35 @@ const SECTIONS: WelcomeSection[] = [
     title: "Utilities & automation",
     features: [
       {
-        title: "Flatten files",
+        title: "Chat Bridge",
         description:
-          "Right-click one or more files or folders in the explorer to combine their text into a numbered markdown bundle, run a configured variant to collect paths from `dataverseIde.flatten.include` or a named `dataverseIde.flatten.configurations` entry, or copy that configured bundle straight to the clipboard — handy as LLM context or for a quick review.",
-        icon: "files",
-        readme: "flatten",
-        actions: [
-          {
-            label: "Flatten Selection",
-            command: "dataverseIde.flatten.selected",
-          },
-          {
-            label: "Flatten Configured",
-            command: "dataverseIde.flatten.configured",
-          },
-          {
-            label: "Copy Configured",
-            command: "dataverseIde.flatten.copyConfigured",
-          },
-        ],
-      },
-      {
-        title: "Patch from chat",
-        description:
-          "Apply full files, unified diffs, SEARCH/REPLACE blocks or Codex patches. Use Chat Bridge Smart Paste (`Ctrl+Alt+V`), or the patch-only shortcut `Ctrl+Alt+Shift+V`. Full files are checked for placeholders and suspicious shrink, a computed diff can be previewed, and files can be selected before writing. Failed blocks are copied back as a correction report; undo history is multi-step and persisted per workspace.",
-        icon: "diff",
-        readme: "patch",
-        actions: [
-          {
-            label: "Apply from Clipboard",
-            command: "dataverseIde.patch.applyClipboard",
-          },
-          {
-            label: "Apply Selected",
-            command: "dataverseIde.patch.applySelected",
-          },
-          {
-            label: "Preview Clipboard",
-            command: "dataverseIde.patch.previewClipboard",
-          },
-          {
-            label: "Copy Patch Instructions",
-            command: "dataverseIde.patch.copyPrompt",
-          },
-          {
-            label: "Undo Last Apply",
-            command: "dataverseIde.patch.undo",
-          },
-          {
-            label: "Apply from Editor",
-            command: "dataverseIde.patch.applyEditor",
-          },
-        ],
-      },
-      {
-        title: "Chat bridge",
-        description:
-          "One clipboard loop for patches and context. Smart Paste routes a reply to patch or READ automatically; a READ request pulls only the files, line ranges and globs the chat asks for, including node_modules and dist. Combined instructions teach the chat both formats.",
+          "One extension for the external-chat clipboard loop. Flatten files into context, answer READ/LIST/SEARCH/GIT DIFF requests for only what the chat asks for, and apply wrapped full files, diffs, deletions and SEARCH/REPLACE blocks. READ also resolves bare package names to their node_modules README. Smart Paste routes automatically; full-file guard, computed preview, selective apply, persisted multi-step undo, and an optional external-change guard are included. `Ctrl+Alt+V` smart-pastes, `Ctrl+Alt+R` answers context requests, and `Ctrl+Alt+Shift+V` applies a patch directly.",
         icon: "comment-discussion",
-        readme: "bridge",
+        readme: "chat-bridge",
         actions: [
           {
             label: "Smart Paste",
             command: "dataverseIde.bridge.smartPaste",
           },
           {
-            label: "Answer READ Request",
+            label: "Answer Context Request",
             command: "dataverseIde.bridge.answerClipboard",
           },
           {
-            label: "Copy Combined Instructions",
+            label: "Copy Instructions",
             command: "dataverseIde.bridge.copyInstructions",
           },
           {
-            label: "Choose Reply Format",
-            command: "dataverseIde.bridge.chooseFormat",
+            label: "Flatten Selected Files",
+            command: "dataverseIde.flatten.selected",
+          },
+          {
+            label: "Preview Clipboard",
+            command: "dataverseIde.patch.previewClipboard",
+          },
+          {
+            label: "Undo Last Apply",
+            command: "dataverseIde.patch.undo",
           },
         ],
       },

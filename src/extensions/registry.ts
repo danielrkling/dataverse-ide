@@ -49,13 +49,11 @@ export const extensionModules: Record<string, () => Promise<{ default: IdeExtens
   esbuild: () => import("./esbuild/extension.js"),
   html: () => import("./html/extension.js"),
   "node-runtime": () => import("./node-runtime/extension.js"),
+  "chat-bridge": () => import("./chat-bridge/extension.js"),
   terminal: () => import("./terminal/extension.js"),
   npm: () => import("./npm/extension.js"),
   gitlab: () => import("./gitlab/extension.js"),
   tailwind: () => import("./tailwind/extension.js"),
-  flatten: () => import("./flatten/extension.js"),
-  patch: () => import("./patch/extension.js"),
-  bridge: () => import("./bridge/extension.js"),
   welcome: () => import("./welcome/extension.js"),
   markdown: () => import("./markdown/extension.js"),
   "ai-chat": () => import("./ai-chat/extension.js"),
@@ -137,24 +135,12 @@ export const extensionManifests: Record<string, ExtensionManifestIdentity> = {
     displayName: "Dataverse IDE Tailwind",
     description: "Compile Tailwind CSS for the workspace.",
   },
-  flatten: {
+  "chat-bridge": {
     publisher: "dataverse-ide",
-    name: "dataverse-ide-flatten",
-    displayName: "Dataverse IDE Flatten",
-    description: "Combine selected files into a single markdown document.",
-  },
-  patch: {
-    publisher: "dataverse-ide",
-    name: "dataverse-ide-patch",
-    displayName: "Dataverse IDE Patch",
-    description: "Apply targeted edits pasted from an external chat to workspace files.",
-  },
-  bridge: {
-    publisher: "dataverse-ide",
-    name: "dataverse-ide-bridge",
+    name: "dataverse-ide-chat-bridge",
     displayName: "Dataverse IDE Chat Bridge",
     description:
-      "Smart-paste routing for external-chat patches and READ requests, plus combined instructions.",
+      "One clipboard workflow for external chat: context, READ requests, patches and deletions.",
   },
   welcome: {
     publisher: "dataverse-ide",

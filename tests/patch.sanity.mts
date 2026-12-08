@@ -5,14 +5,20 @@
  */
 import { strict as assert } from "node:assert";
 
-import { applyEditsToText, stripLineNumberPrefixes } from "../src/extensions/patch/apply.ts";
-import { analyzeFullFileReplacement, countFileLines } from "../src/extensions/patch/guard.ts";
-import { parsePatchDocument } from "../src/extensions/patch/parse.ts";
+import {
+  applyEditsToText,
+  stripLineNumberPrefixes,
+} from "../src/extensions/chat-bridge/patch/apply.ts";
+import {
+  analyzeFullFileReplacement,
+  countFileLines,
+} from "../src/extensions/chat-bridge/patch/guard.ts";
+import { parsePatchDocument } from "../src/extensions/chat-bridge/patch/parse.ts";
 import {
   buildPatchPrompt,
   DEFAULT_REPLY_FORMAT,
   normalizeReplyFormat,
-} from "../src/extensions/patch/prompt.ts";
+} from "../src/extensions/chat-bridge/patch/prompt.ts";
 
 const options = {
   fuzzy: true,

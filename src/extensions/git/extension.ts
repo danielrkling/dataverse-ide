@@ -422,8 +422,7 @@ export async function installDataverseGitExtension(
               "Hide untracked files from Source Control.",
             ],
             default: "mixed",
-            description:
-              "Controls how untracked files are shown in the Source Control view.",
+            description: "Controls how untracked files are shown in the Source Control view.",
           },
           "dataverseIde.git.autoFetchMinutes": {
             type: "number",
@@ -1013,10 +1012,7 @@ export async function installDataverseGitExtension(
 
   const changesGroup = sourceControl.createResourceGroup("changes", "Changes");
 
-  const untrackedGroup = sourceControl.createResourceGroup(
-    "untracked",
-    "Untracked Changes",
-  );
+  const untrackedGroup = sourceControl.createResourceGroup("untracked", "Untracked Changes");
 
   for (const group of [conflictsGroup, stagedGroup, changesGroup, untrackedGroup]) {
     group.hideWhenEmpty = true;
@@ -1167,9 +1163,7 @@ export async function installDataverseGitExtension(
       .getConfiguration("dataverseIde.git", rootUri)
       .get<"mixed" | "separate" | "hidden">("untrackedChanges", "mixed");
 
-    const conflictedEntries = snapshot.entries.filter(
-      (entry) => entry.status === "conflicted",
-    );
+    const conflictedEntries = snapshot.entries.filter((entry) => entry.status === "conflicted");
 
     const conflictPaths = new Set(conflictedEntries.map((entry) => entry.path));
 
@@ -1210,12 +1204,9 @@ export async function installDataverseGitExtension(
     );
 
     sourceControl.count = new Set(
-      [
-        ...visibleChangedEntries,
-        ...stagedEntries,
-        ...conflictedEntries,
-        ...untrackedEntries,
-      ].map((entry) => entry.path),
+      [...visibleChangedEntries, ...stagedEntries, ...conflictedEntries, ...untrackedEntries].map(
+        (entry) => entry.path,
+      ),
     ).size;
 
     /*
@@ -1505,6 +1496,44 @@ export async function installDataverseGitExtension(
     }
   }
 
+  /*
+   * Git operations on browser-backed file systems can take a while (a full
+   * status scan touches every tracked file). Wrap user-initiated work in a
+   * notification so the workbench shows that something is happening, and
+   * report the status-refresh phase instead of leaving the notification
+   * looking stuck.
+   */
+  type GitProgress = vscodeType.Progress<{ message?: string; increment?: number }>;
+
+  function withGitProgress<T>(
+    title: string,
+    task: (progress: GitProgress) => Promise<T>,
+  ): Thenable<T> {
+    return vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title,
+        cancellable: false,
+      },
+      task,
+    );
+  }
+
+  async function withGitProgressAndRefresh<T>(
+    title: string,
+    task: (progress: GitProgress) => Promise<T>,
+  ): Promise<T> {
+    return withGitProgress(title, async (progress) => {
+      const result = await task(progress);
+
+      progress.report({ message: "Refreshing status…" });
+
+      await refresh();
+
+      return result;
+    });
+  }
+
   function scheduleRefresh(delayMs = 350, filepath?: string): void {
     /*
      * A full refresh (or a .gitignore change, which can affect unrelated
@@ -1623,7 +1652,9 @@ export async function installDataverseGitExtension(
   }
 
   const refreshCommand = vscode.commands.registerCommand("dataverseGit.refresh", async () => {
-    await refresh();
+    await withGitProgress("Refreshing Git status…", async () => {
+      await refresh();
+    });
   });
 
   /*
@@ -1659,8 +1690,9 @@ export async function installDataverseGitExtension(
       }
 
       try {
-        await stagePaths(workspaceHandle, [filepath]);
-        await refresh();
+        await withGitProgressAndRefresh(`Staging ${filepath}…`, async () => {
+          await stagePaths(workspaceHandle, [filepath]);
+        });
       } catch (error) {
         console.error("[Dataverse IDE] Git stage failed.", error);
 
@@ -1675,8 +1707,9 @@ export async function installDataverseGitExtension(
 
   const stageAllCommand = vscode.commands.registerCommand("dataverseGit.stageAll", async () => {
     try {
-      await stageAll(workspaceHandle);
-      await refresh();
+      await withGitProgressAndRefresh("Staging all changes…", async () => {
+        await stageAll(workspaceHandle);
+      });
     } catch (error) {
       console.error("[Dataverse IDE] Git stage-all failed.", error);
 
@@ -1702,8 +1735,9 @@ export async function installDataverseGitExtension(
       }
 
       try {
-        await unstagePaths(workspaceHandle, [filepath]);
-        await refresh();
+        await withGitProgressAndRefresh(`Unstaging ${filepath}…`, async () => {
+          await unstagePaths(workspaceHandle, [filepath]);
+        });
       } catch (error) {
         console.error("[Dataverse IDE] Git unstage failed.", error);
 
@@ -1718,8 +1752,9 @@ export async function installDataverseGitExtension(
 
   const unstageAllCommand = vscode.commands.registerCommand("dataverseGit.unstageAll", async () => {
     try {
-      await unstageAll(workspaceHandle);
-      await refresh();
+      await withGitProgressAndRefresh("Unstaging all changes…", async () => {
+        await unstageAll(workspaceHandle);
+      });
     } catch (error) {
       console.error("[Dataverse IDE] Git unstage-all failed.", error);
 
@@ -1757,8 +1792,9 @@ export async function installDataverseGitExtension(
       }
 
       try {
-        await discardPaths(workspaceHandle, [filepath]);
-        await refresh();
+        await withGitProgressAndRefresh(`Discarding changes in ${filepath}…`, async () => {
+          await discardPaths(workspaceHandle, [filepath]);
+        });
       } catch (error) {
         console.error("[Dataverse IDE] Git discard failed.", error);
 
@@ -1773,7 +1809,9 @@ export async function installDataverseGitExtension(
 
   const discardAllCommand = vscode.commands.registerCommand("dataverseGit.discardAll", async () => {
     try {
-      const snapshot = await getGitRepositorySnapshot(workspaceHandle);
+      const snapshot = await withGitProgress("Reading Git status…", async () =>
+        getGitRepositorySnapshot(workspaceHandle),
+      );
 
       const paths = snapshot.entries.filter((entry) => entry.changed).map((entry) => entry.path);
 
@@ -1795,8 +1833,9 @@ export async function installDataverseGitExtension(
         return;
       }
 
-      await discardPaths(workspaceHandle, paths);
-      await refresh();
+      await withGitProgressAndRefresh("Discarding all changes…", async () => {
+        await discardPaths(workspaceHandle, paths);
+      });
     } catch (error) {
       console.error("[Dataverse IDE] Git discard-all failed.", error);
 
@@ -1824,7 +1863,9 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        const headCommit = await getHeadCommit(workspaceHandle);
+        const headCommit = await withGitProgress("Preparing Git diff…", async () =>
+          getHeadCommit(workspaceHandle),
+        );
 
         if (headCommit == null) {
           await vscode.window.showInformationMessage("This file has no committed version yet.");
@@ -1885,7 +1926,9 @@ export async function installDataverseGitExtension(
       return mergeMessage;
     }
 
-    const recent = await getRecentCommits(workspaceHandle, 20);
+    const recent = await withGitProgress("Reading recent commits…", async () =>
+      getRecentCommits(workspaceHandle, 20),
+    );
 
     if (recent.length === 0 || !recent.every((commit) => commit.message.length > 0)) {
       await vscode.window.showWarningMessage("Enter a commit message before committing.");
@@ -1934,14 +1977,16 @@ export async function installDataverseGitExtension(
     }
 
     try {
-      const commitId = await createCommit(workspaceHandle, {
-        message,
-        author,
+      const commitId = await withGitProgressAndRefresh("Creating commit…", async () => {
+        const oid = await createCommit(workspaceHandle, {
+          message,
+          author,
+        });
+
+        sourceControl.inputBox.value = "";
+
+        return oid;
       });
-
-      sourceControl.inputBox.value = "";
-
-      await refresh();
 
       await vscode.window.showInformationMessage(`Created commit ${commitId.slice(0, 8)}.`);
     } catch (error) {
@@ -1978,15 +2023,17 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        const commitId = await createCommit(workspaceHandle, {
-          message,
-          author,
-          amend: true,
+        const commitId = await withGitProgressAndRefresh("Amending commit…", async () => {
+          const oid = await createCommit(workspaceHandle, {
+            message,
+            author,
+            amend: true,
+          });
+
+          sourceControl.inputBox.value = "";
+
+          return oid;
         });
-
-        sourceControl.inputBox.value = "";
-
-        await refresh();
 
         await vscode.window.showInformationMessage(`Amended into ${commitId.slice(0, 8)}.`);
       } catch (error) {
@@ -2002,7 +2049,9 @@ export async function installDataverseGitExtension(
   );
 
   async function selectStash(title: string) {
-    const stashes = await listStashes(workspaceHandle);
+    const stashes = await withGitProgress("Reading stashes…", async () =>
+      listStashes(workspaceHandle),
+    );
 
     if (stashes.length === 0) {
       await vscode.window.showInformationMessage("There are no stashes.");
@@ -2026,140 +2075,124 @@ export async function installDataverseGitExtension(
     return selected?.stash;
   }
 
-  const stashCommand = vscode.commands.registerCommand(
-    "dataverseGit.stash",
-    async () => {
-      const message = await vscode.window.showInputBox({
-        title: "Stash Changes",
-        prompt: "Optional message for this stash.",
-        ignoreFocusOut: true,
-      });
+  const stashCommand = vscode.commands.registerCommand("dataverseGit.stash", async () => {
+    const message = await vscode.window.showInputBox({
+      title: "Stash Changes",
+      prompt: "Optional message for this stash.",
+      ignoreFocusOut: true,
+    });
 
-      if (message == null) {
-        return;
-      }
+    if (message == null) {
+      return;
+    }
 
-      const author = await getCommitAuthor();
+    const author = await getCommitAuthor();
 
-      if (author == null) {
-        return;
-      }
+    if (author == null) {
+      return;
+    }
 
-      try {
+    try {
+      await withGitProgressAndRefresh("Stashing changes…", async () => {
         await createStash(workspaceHandle, {
           author,
           message,
         });
+      });
 
-        await refresh();
+      await vscode.window.showInformationMessage("Stashed tracked changes.");
+    } catch (error) {
+      console.error("[Dataverse IDE] Git stash failed.", error);
 
-        await vscode.window.showInformationMessage("Stashed tracked changes.");
-      } catch (error) {
-        console.error("[Dataverse IDE] Git stash failed.", error);
+      await vscode.window.showErrorMessage(
+        error instanceof Error
+          ? `Unable to stash changes: ${error.message}`
+          : "Unable to stash changes.",
+      );
+    }
+  });
 
-        await vscode.window.showErrorMessage(
-          error instanceof Error
-            ? `Unable to stash changes: ${error.message}`
-            : "Unable to stash changes.",
-        );
+  const stashApplyCommand = vscode.commands.registerCommand("dataverseGit.stashApply", async () => {
+    try {
+      const stash = await selectStash("Apply Stash");
+
+      if (stash == null) {
+        return;
       }
-    },
-  );
 
-  const stashApplyCommand = vscode.commands.registerCommand(
-    "dataverseGit.stashApply",
-    async () => {
-      try {
-        const stash = await selectStash("Apply Stash");
-
-        if (stash == null) {
-          return;
-        }
-
+      await withGitProgressAndRefresh(`Applying stash@{${stash.index}}…`, async () => {
         await applyStash(workspaceHandle, stash.index);
+      });
 
-        await refresh();
+      await vscode.window.showInformationMessage(`Applied stash@{${stash.index}}.`);
+    } catch (error) {
+      console.error("[Dataverse IDE] Git stash apply failed.", error);
 
-        await vscode.window.showInformationMessage(`Applied stash@{${stash.index}}.`);
-      } catch (error) {
-        console.error("[Dataverse IDE] Git stash apply failed.", error);
+      await vscode.window.showErrorMessage(
+        error instanceof Error
+          ? `Unable to apply stash: ${error.message}`
+          : "Unable to apply stash.",
+      );
+    }
+  });
 
-        await vscode.window.showErrorMessage(
-          error instanceof Error
-            ? `Unable to apply stash: ${error.message}`
-            : "Unable to apply stash.",
-        );
+  const stashPopCommand = vscode.commands.registerCommand("dataverseGit.stashPop", async () => {
+    try {
+      const stash = await selectStash("Pop Stash");
+
+      if (stash == null) {
+        return;
       }
-    },
-  );
 
-  const stashPopCommand = vscode.commands.registerCommand(
-    "dataverseGit.stashPop",
-    async () => {
-      try {
-        const stash = await selectStash("Pop Stash");
-
-        if (stash == null) {
-          return;
-        }
-
+      await withGitProgressAndRefresh(`Popping stash@{${stash.index}}…`, async () => {
         await applyStash(workspaceHandle, stash.index, {
           pop: true,
         });
+      });
 
-        await refresh();
+      await vscode.window.showInformationMessage(`Popped stash@{${stash.index}}.`);
+    } catch (error) {
+      console.error("[Dataverse IDE] Git stash pop failed.", error);
 
-        await vscode.window.showInformationMessage(`Popped stash@{${stash.index}}.`);
-      } catch (error) {
-        console.error("[Dataverse IDE] Git stash pop failed.", error);
+      await vscode.window.showErrorMessage(
+        error instanceof Error ? `Unable to pop stash: ${error.message}` : "Unable to pop stash.",
+      );
+    }
+  });
 
-        await vscode.window.showErrorMessage(
-          error instanceof Error
-            ? `Unable to pop stash: ${error.message}`
-            : "Unable to pop stash.",
-        );
+  const stashDropCommand = vscode.commands.registerCommand("dataverseGit.stashDrop", async () => {
+    try {
+      const stash = await selectStash("Drop Stash");
+
+      if (stash == null) {
+        return;
       }
-    },
-  );
 
-  const stashDropCommand = vscode.commands.registerCommand(
-    "dataverseGit.stashDrop",
-    async () => {
-      try {
-        const stash = await selectStash("Drop Stash");
+      const confirmation = await vscode.window.showWarningMessage(
+        `Drop stash@{${stash.index}}? This cannot be undone.`,
+        {
+          modal: true,
+        },
+        "Drop Stash",
+      );
 
-        if (stash == null) {
-          return;
-        }
+      if (confirmation !== "Drop Stash") {
+        return;
+      }
 
-        const confirmation = await vscode.window.showWarningMessage(
-          `Drop stash@{${stash.index}}? This cannot be undone.`,
-          {
-            modal: true,
-          },
-          "Drop Stash",
-        );
-
-        if (confirmation !== "Drop Stash") {
-          return;
-        }
-
+      await withGitProgressAndRefresh(`Dropping stash@{${stash.index}}…`, async () => {
         await dropStash(workspaceHandle, stash.index);
+      });
 
-        await refresh();
+      await vscode.window.showInformationMessage(`Dropped stash@{${stash.index}}.`);
+    } catch (error) {
+      console.error("[Dataverse IDE] Git stash drop failed.", error);
 
-        await vscode.window.showInformationMessage(`Dropped stash@{${stash.index}}.`);
-      } catch (error) {
-        console.error("[Dataverse IDE] Git stash drop failed.", error);
-
-        await vscode.window.showErrorMessage(
-          error instanceof Error
-            ? `Unable to drop stash: ${error.message}`
-            : "Unable to drop stash.",
-        );
-      }
-    },
-  );
+      await vscode.window.showErrorMessage(
+        error instanceof Error ? `Unable to drop stash: ${error.message}` : "Unable to drop stash.",
+      );
+    }
+  });
 
   async function resolveConflictFromArgument(
     argument: unknown,
@@ -2176,9 +2209,9 @@ export async function installDataverseGitExtension(
     }
 
     try {
-      await resolveConflict(workspaceHandle, filepath, side);
-
-      await refresh();
+      await withGitProgressAndRefresh(`Resolving ${filepath}…`, async () => {
+        await resolveConflict(workspaceHandle, filepath, side);
+      });
     } catch (error) {
       console.error("[Dataverse IDE] Git conflict resolution failed.", error);
 
@@ -2297,14 +2330,14 @@ export async function installDataverseGitExtension(
 
         const encoder = new TextEncoder();
 
-        await stageExactContent(
-          workspaceHandle,
-          target.filepath,
-          encoder.encode(stagedContent),
-          encoder.encode(target.currentText),
-        );
-
-        await refresh();
+        await withGitProgressAndRefresh("Staging selected lines…", async () => {
+          await stageExactContent(
+            workspaceHandle,
+            target.filepath,
+            encoder.encode(stagedContent),
+            encoder.encode(target.currentText),
+          );
+        });
 
         await vscode.window.showInformationMessage("Staged the selected lines.");
       } catch (error) {
@@ -2375,24 +2408,24 @@ export async function installDataverseGitExtension(
          */
         const editor = vscode.window.activeTextEditor;
 
-        if (editor != null) {
-          const firstPosition = editor.document.positionAt(0);
-          const lastPosition = editor.document.positionAt(editor.document.getText().length);
+        await withGitProgressAndRefresh("Discarding selected lines…", async () => {
+          if (editor != null) {
+            const firstPosition = editor.document.positionAt(0);
+            const lastPosition = editor.document.positionAt(editor.document.getText().length);
 
-          await editor.edit((builder) =>
-            builder.replace(new vscode.Range(firstPosition, lastPosition), restoredContent),
-          );
+            await editor.edit((builder) =>
+              builder.replace(new vscode.Range(firstPosition, lastPosition), restoredContent),
+            );
 
-          await editor.document.save();
-        } else {
-          await writeWorkdirFile(
-            workspaceHandle,
-            target.filepath,
-            new TextEncoder().encode(restoredContent),
-          );
-        }
-
-        await refresh();
+            await editor.document.save();
+          } else {
+            await writeWorkdirFile(
+              workspaceHandle,
+              target.filepath,
+              new TextEncoder().encode(restoredContent),
+            );
+          }
+        });
 
         await vscode.window.showInformationMessage("Discarded the selected changes.");
       } catch (error) {
@@ -2456,13 +2489,13 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        await writeWorkdirFile(
-          workspaceHandle,
-          ".gitignore",
-          encoder.encode(`${existing}${additionBlock}`),
-        );
-
-        await refresh();
+        await withGitProgressAndRefresh(`Adding ${filepath} to .gitignore…`, async () => {
+          await writeWorkdirFile(
+            workspaceHandle,
+            ".gitignore",
+            encoder.encode(`${existing}${additionBlock}`),
+          );
+        });
       } catch (error) {
         console.error("[Dataverse IDE] Add-to-gitignore failed.", error);
 
@@ -2507,9 +2540,9 @@ export async function installDataverseGitExtension(
     }
 
     try {
-      await initializeRepository(workspaceHandle, initialBranch);
-
-      await refresh();
+      await withGitProgressAndRefresh("Initializing Git repository…", async () => {
+        await initializeRepository(workspaceHandle, initialBranch);
+      });
 
       await vscode.window.showInformationMessage(
         `Initialized Git repository on branch "${initialBranch.trim()}".`,
@@ -2562,11 +2595,16 @@ export async function installDataverseGitExtension(
       }
 
       try {
-        await createBranch(workspaceHandle, branchName, {
-          checkout: checkoutChoice.checkout,
-        });
-
-        await refresh();
+        await withGitProgressAndRefresh(
+          checkoutChoice.checkout
+            ? `Creating and switching to "${branchName.trim()}"…`
+            : `Creating branch "${branchName.trim()}"…`,
+          async () => {
+            await createBranch(workspaceHandle, branchName, {
+              checkout: checkoutChoice.checkout,
+            });
+          },
+        );
 
         await vscode.window.showInformationMessage(
           checkoutChoice.checkout
@@ -2597,14 +2635,12 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        const branches = (await listLocalBranches(workspaceHandle)).filter(
-          (branch) => !branch.current,
-        );
+        const branches = (
+          await withGitProgress("Reading branches…", async () => listLocalBranches(workspaceHandle))
+        ).filter((branch) => !branch.current);
 
         if (branches.length === 0) {
-          await vscode.window.showInformationMessage(
-            "There is no other local branch to merge.",
-          );
+          await vscode.window.showInformationMessage("There is no other local branch to merge.");
 
           return;
         }
@@ -2631,11 +2667,13 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        const result = await mergeBranch(workspaceHandle, selected.branch.name, {
-          author,
-        });
-
-        await refresh();
+        const result = await withGitProgressAndRefresh(
+          `Merging "${selected.branch.name}" into "${currentBranch}"…`,
+          async () =>
+            mergeBranch(workspaceHandle, selected.branch.name, {
+              author,
+            }),
+        );
 
         if (result.kind === "conflict") {
           const files = result.files ?? [];
@@ -2669,9 +2707,10 @@ export async function installDataverseGitExtension(
         }
 
         await vscode.window.showInformationMessage(
-          `Merged "${selected.branch.name}" into "${currentBranch}" (${
-            (result.oid ?? "").slice(0, 8)
-          }).`,
+          `Merged "${selected.branch.name}" into "${currentBranch}" (${(result.oid ?? "").slice(
+            0,
+            8,
+          )}).`,
         );
       } catch (error) {
         console.error("[Dataverse IDE] Git merge failed.", error);
@@ -2685,46 +2724,45 @@ export async function installDataverseGitExtension(
     },
   );
 
-  const abortMergeCommand = vscode.commands.registerCommand(
-    "dataverseGit.abortMerge",
-    async () => {
-      const confirmation = await vscode.window.showWarningMessage(
-        "Abort the current merge and restore the branch? Conflict markers and unstaged merge changes will be discarded.",
-        {
-          modal: true,
-        },
-        "Abort Merge",
-      );
+  const abortMergeCommand = vscode.commands.registerCommand("dataverseGit.abortMerge", async () => {
+    const confirmation = await vscode.window.showWarningMessage(
+      "Abort the current merge and restore the branch? Conflict markers and unstaged merge changes will be discarded.",
+      {
+        modal: true,
+      },
+      "Abort Merge",
+    );
 
-      if (confirmation !== "Abort Merge") {
-        return;
-      }
+    if (confirmation !== "Abort Merge") {
+      return;
+    }
 
-      try {
+    try {
+      await withGitProgressAndRefresh("Aborting merge…", async () => {
         await abortMerge(workspaceHandle);
 
         sourceControl.inputBox.value = "";
+      });
 
-        await refresh();
+      await vscode.window.showInformationMessage("Merge aborted.");
+    } catch (error) {
+      console.error("[Dataverse IDE] Git merge abort failed.", error);
 
-        await vscode.window.showInformationMessage("Merge aborted.");
-      } catch (error) {
-        console.error("[Dataverse IDE] Git merge abort failed.", error);
-
-        await vscode.window.showErrorMessage(
-          error instanceof Error
-            ? `Unable to abort merge: ${error.message}`
-            : "Unable to abort merge.",
-        );
-      }
-    },
-  );
+      await vscode.window.showErrorMessage(
+        error instanceof Error
+          ? `Unable to abort merge: ${error.message}`
+          : "Unable to abort merge.",
+      );
+    }
+  });
 
   const switchBranchCommand = vscode.commands.registerCommand(
     "dataverseGit.switchBranch",
     async () => {
       try {
-        const branches = await listLocalBranches(workspaceHandle);
+        const branches = await withGitProgress("Reading branches…", async () =>
+          listLocalBranches(workspaceHandle),
+        );
 
         if (branches.length === 0) {
           await vscode.window.showWarningMessage(
@@ -2759,26 +2797,31 @@ export async function installDataverseGitExtension(
           localBranchName: branch.name,
         }));
 
-        const remotes = await listRemotes(workspaceHandle);
+        const remoteOptions = await withGitProgress(
+          "Reading remote branches…",
+          async (): Promise<BranchPick[]> => {
+            const remotes = await listRemotes(workspaceHandle);
 
-        const remoteOptions: BranchPick[] = (
-          await Promise.all(
-            remotes.map(async (remote) => {
-              const names = await listRemoteBranches(workspaceHandle, remote.name);
+            return (
+              await Promise.all(
+                remotes.map(async (remote) => {
+                  const names = await listRemoteBranches(workspaceHandle, remote.name);
 
-              return names
-                .filter((name) => name !== currentBranchName)
-                .map((name) => ({
-                  label: `$(cloud) ${remote.name}/${name}`,
-                  description: `${remote.name} — create local branch`,
-                  remote: {
-                    remoteName: remote.name,
-                    branchName: name,
-                  },
-                }));
-            }),
-          )
-        ).flat();
+                  return names
+                    .filter((name) => name !== currentBranchName)
+                    .map((name) => ({
+                      label: `$(cloud) ${remote.name}/${name}`,
+                      description: `${remote.name} — create local branch`,
+                      remote: {
+                        remoteName: remote.name,
+                        branchName: name,
+                      },
+                    }));
+                }),
+              )
+            ).flat();
+          },
+        );
 
         const selected = await vscode.window.showQuickPick<BranchPick>(
           [...localOptions, ...remoteOptions],
@@ -2793,11 +2836,13 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        if (selected.remote != null) {
+        const remote = selected.remote;
+
+        if (remote != null) {
           const localNameInput = await vscode.window.showInputBox({
             title: "Create Local Branch From Remote",
-            prompt: `Create a local branch from ${selected.remote.remoteName}/${selected.remote.branchName} and switch to it.`,
-            value: selected.remote.branchName,
+            prompt: `Create a local branch from ${remote.remoteName}/${remote.branchName} and switch to it.`,
+            value: remote.branchName,
             ignoreFocusOut: true,
           });
 
@@ -2807,33 +2852,38 @@ export async function installDataverseGitExtension(
 
           const localName = localNameInput.trim();
 
-          await createBranchFrom(
-            workspaceHandle,
-            localName,
-            `refs/remotes/${selected.remote.remoteName}/${selected.remote.branchName}`,
-            {
-              checkout: true,
+          await withGitProgressAndRefresh(
+            `Creating "${localName}" from ${remote.remoteName}/${remote.branchName}…`,
+            async () => {
+              await createBranchFrom(
+                workspaceHandle,
+                localName,
+                `refs/remotes/${remote.remoteName}/${remote.branchName}`,
+                {
+                  checkout: true,
+                },
+              );
             },
           );
 
-          await refresh();
-
           await vscode.window.showInformationMessage(
-            `Created and switched to "${localName}" (from ${selected.remote.remoteName}/${selected.remote.branchName}).`,
+            `Created and switched to "${localName}" (from ${remote.remoteName}/${remote.branchName}).`,
           );
 
           return;
         }
 
-        if (selected.localBranchName == null) {
+        const localBranchName = selected.localBranchName;
+
+        if (localBranchName == null) {
           return;
         }
 
-        await switchBranch(workspaceHandle, selected.localBranchName);
+        await withGitProgressAndRefresh(`Switching to "${localBranchName}"…`, async () => {
+          await switchBranch(workspaceHandle, localBranchName);
+        });
 
-        await refresh();
-
-        await vscode.window.showInformationMessage(`Switched to "${selected.localBranchName}".`);
+        await vscode.window.showInformationMessage(`Switched to "${localBranchName}".`);
       } catch (error) {
         console.error("[Dataverse IDE] Git branch switch failed.", error);
 
@@ -2850,7 +2900,9 @@ export async function installDataverseGitExtension(
     "dataverseGit.deleteBranch",
     async () => {
       try {
-        const branches = await listLocalBranches(workspaceHandle);
+        const branches = await withGitProgress("Reading branches…", async () =>
+          listLocalBranches(workspaceHandle),
+        );
 
         const candidates = branches.filter((branch) => !branch.current);
 
@@ -2890,9 +2942,9 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        await deleteLocalBranch(workspaceHandle, selected.branch.name);
-
-        await refresh();
+        await withGitProgressAndRefresh(`Deleting branch "${selected.branch.name}"…`, async () => {
+          await deleteLocalBranch(workspaceHandle, selected.branch.name);
+        });
 
         await vscode.window.showInformationMessage(
           `Deleted local branch "${selected.branch.name}".`,
@@ -2932,8 +2984,9 @@ export async function installDataverseGitExtension(
       return;
     }
 
-    await resetBranchToCommit(workspaceHandle, commitOid);
-    await refresh();
+    await withGitProgressAndRefresh(`Resetting "${branchName}" to ${shortOid}…`, async () => {
+      await resetBranchToCommit(workspaceHandle, commitOid);
+    });
 
     await vscode.window.showInformationMessage(`Reset branch "${branchName}" to ${shortOid}.`);
   }
@@ -2942,7 +2995,9 @@ export async function installDataverseGitExtension(
     "dataverseGit.resetToCommit",
     async () => {
       try {
-        const commits = await getRecentCommits(workspaceHandle, 50);
+        const commits = await withGitProgress("Reading Git history…", async () =>
+          getRecentCommits(workspaceHandle, 50),
+        );
 
         if (commits.length === 0) {
           await vscode.window.showInformationMessage("This repository has no commits yet.");
@@ -2985,7 +3040,9 @@ export async function installDataverseGitExtension(
     "dataverseGit.showHistory",
     async () => {
       try {
-        const commits = await getRecentCommits(workspaceHandle, 25);
+        const commits = await withGitProgress("Reading Git history…", async () =>
+          getRecentCommits(workspaceHandle, 25),
+        );
 
         if (commits.length === 0) {
           await vscode.window.showInformationMessage("This repository has no commits yet.");
@@ -3089,8 +3146,12 @@ export async function installDataverseGitExtension(
         }
 
         try {
-          await checkoutCommit(workspaceHandle, selected.commitOid);
-          await refresh();
+          await withGitProgressAndRefresh(
+            `Checking out ${selected.commitOid.slice(0, 8)}…`,
+            async () => {
+              await checkoutCommit(workspaceHandle, selected.commitOid);
+            },
+          );
 
           await vscode.window.showInformationMessage(
             `Checked out ${selected.commitOid.slice(0, 8)} (detached HEAD).`,
@@ -3170,7 +3231,9 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        const commits = await getRecentCommits(workspaceHandle, 200, { filepath });
+        const commits = await withGitProgress(`Reading history for ${filepath}…`, async () =>
+          getRecentCommits(workspaceHandle, 200, { filepath }),
+        );
 
         if (commits.length === 0) {
           await vscode.window.showInformationMessage(`"${filepath}" has no commit history yet.`);
@@ -3247,8 +3310,9 @@ export async function installDataverseGitExtension(
         }
 
         try {
-          await restoreFileFromCommit(workspaceHandle, selectedCommit.oid, filepath);
-          await refresh();
+          await withGitProgressAndRefresh(`Restoring "${filepath}"…`, async () => {
+            await restoreFileFromCommit(workspaceHandle, selectedCommit.oid, filepath);
+          });
 
           await vscode.window.showInformationMessage(`Restored "${filepath}" from ${shortOid}.`);
         } catch (restoreError) {
@@ -3290,46 +3354,45 @@ export async function installDataverseGitExtension(
     let pullConflicted = false;
     let pullMerged = false;
 
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Syncing with ${remoteName}…`,
-        cancellable: false,
-      },
-      async () => {
-        try {
-          const result = await pullRemote(workspaceHandle, remoteName, {
-            credentialsProvider: credentialProvider,
-            allowMerge: true,
-            getAuthor: getCommitAuthor,
-          });
+    await withGitProgress(`Syncing with ${remoteName}…`, async (progress) => {
+      progress.report({ message: "Pulling…" });
 
-          pullConflicted = result.merge?.kind === "conflict";
-          pullMerged = result.strategy === "merge";
-
-          await markFetchedNow();
-        } catch (pullError) {
-          /*
-           * A first push has no remote branch to pull from yet. Log the
-           * failed pull and let push publish the branch; a genuinely
-           * diverged branch is handled by the merge result below.
-           */
-          console.warn("[Dataverse IDE] Pull during sync did not apply.", pullError);
-        }
-
-        if (pullConflicted) {
-          await refresh();
-
-          return;
-        }
-
-        await pushRemote(workspaceHandle, remoteName, {
+      try {
+        const result = await pullRemote(workspaceHandle, remoteName, {
           credentialsProvider: credentialProvider,
+          allowMerge: true,
+          getAuthor: getCommitAuthor,
         });
 
+        pullConflicted = result.merge?.kind === "conflict";
+        pullMerged = result.strategy === "merge";
+
+        await markFetchedNow();
+      } catch (pullError) {
+        /*
+         * A first push has no remote branch to pull from yet. Log the
+         * failed pull and let push publish the branch; a genuinely
+         * diverged branch is handled by the merge result below.
+         */
+        console.warn("[Dataverse IDE] Pull during sync did not apply.", pullError);
+      }
+
+      if (pullConflicted) {
+        progress.report({ message: "Refreshing status…" });
         await refresh();
-      },
-    );
+
+        return;
+      }
+
+      progress.report({ message: "Pushing…" });
+
+      await pushRemote(workspaceHandle, remoteName, {
+        credentialsProvider: credentialProvider,
+      });
+
+      progress.report({ message: "Refreshing status…" });
+      await refresh();
+    });
 
     if (pullConflicted) {
       await vscode.window.showWarningMessage(
@@ -3404,21 +3467,17 @@ export async function installDataverseGitExtension(
       return;
     }
 
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: "Cloning repository…",
-        cancellable: false,
-      },
-      async () => {
-        await cloneRepository(workspaceHandle, remoteUrl.trim(), {
-          credentialsProvider: credentialProvider,
-          depth: 50,
-        });
+    await withGitProgress("Cloning repository…", async (progress) => {
+      progress.report({ message: remoteUrl.trim() });
 
-        await refresh();
-      },
-    );
+      await cloneRepository(workspaceHandle, remoteUrl.trim(), {
+        credentialsProvider: credentialProvider,
+        depth: 50,
+      });
+
+      progress.report({ message: "Refreshing status…" });
+      await refresh();
+    });
 
     await vscode.window.showInformationMessage(`Cloned "${remoteUrl.trim()}" into the workspace.`);
   });
@@ -3448,9 +3507,9 @@ export async function installDataverseGitExtension(
     }
 
     try {
-      await addRemote(workspaceHandle, remoteName.trim(), remoteUrl.trim());
-
-      await refresh();
+      await withGitProgressAndRefresh(`Adding remote "${remoteName.trim()}"…`, async () => {
+        await addRemote(workspaceHandle, remoteName.trim(), remoteUrl.trim());
+      });
 
       await vscode.window.showInformationMessage(
         `Added remote "${remoteName.trim()}" -> ${remoteUrl.trim()}.`,
@@ -3491,9 +3550,9 @@ export async function installDataverseGitExtension(
           return;
         }
 
-        await deleteRemote(workspaceHandle, selected.name);
-
-        await refresh();
+        await withGitProgressAndRefresh(`Removing remote "${selected.name}"…`, async () => {
+          await deleteRemote(workspaceHandle, selected.name);
+        });
 
         await vscode.window.showInformationMessage(`Removed remote "${selected.name}".`);
       } catch (error) {
@@ -3521,22 +3580,15 @@ export async function installDataverseGitExtension(
       return;
     }
 
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Fetching from ${remoteName}…`,
-        cancellable: false,
-      },
-      async () => {
-        await fetchRemote(workspaceHandle, remoteName, {
-          credentialsProvider: credentialProvider,
-        });
+    await withGitProgressAndRefresh(`Fetching from ${remoteName}…`, async (progress) => {
+      progress.report({ message: "Downloading refs…" });
 
-        await markFetchedNow();
-      },
-    );
+      await fetchRemote(workspaceHandle, remoteName, {
+        credentialsProvider: credentialProvider,
+      });
 
-    await refresh();
+      await markFetchedNow();
+    });
 
     await vscode.window.showInformationMessage(`Fetched from "${remoteName}".`);
   });
@@ -3559,40 +3611,34 @@ export async function installDataverseGitExtension(
     let pullConflicted = false;
     let pullMerged = false;
 
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Pulling from ${remoteName}…`,
-        cancellable: false,
-      },
-      async () => {
-        const result = await pullRemote(workspaceHandle, remoteName, {
-          credentialsProvider: credentialProvider,
-          allowMerge: true,
-          getAuthor: getCommitAuthor,
-        });
+    await withGitProgress(`Pulling from ${remoteName}…`, async (progress) => {
+      progress.report({ message: "Fetching…" });
 
-        pullConflicted = result.merge?.kind === "conflict";
-        pullMerged = result.strategy === "merge";
+      const result = await pullRemote(workspaceHandle, remoteName, {
+        credentialsProvider: credentialProvider,
+        allowMerge: true,
+        getAuthor: getCommitAuthor,
+      });
 
-        await markFetchedNow();
+      pullConflicted = result.merge?.kind === "conflict";
+      pullMerged = result.strategy === "merge";
 
-        await refresh();
-      },
-    );
+      await markFetchedNow();
+
+      progress.report({ message: "Refreshing status…" });
+      await refresh();
+    });
 
     if (pullConflicted) {
       await vscode.window.showWarningMessage(
-        "Pull produced merge conflicts. Resolve them, stage the files, and commit — or run \"Git: Abort Merge\".",
+        'Pull produced merge conflicts. Resolve them, stage the files, and commit — or run "Git: Abort Merge".',
       );
 
       return;
     }
 
     await vscode.window.showInformationMessage(
-      pullMerged
-        ? `Pulled and merged from "${remoteName}".`
-        : `Pulled from "${remoteName}".`,
+      pullMerged ? `Pulled and merged from "${remoteName}".` : `Pulled from "${remoteName}".`,
     );
   });
 
@@ -3611,18 +3657,13 @@ export async function installDataverseGitExtension(
       return;
     }
 
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Pushing to ${remoteName}…`,
-        cancellable: false,
-      },
-      async () => {
-        await pushRemote(workspaceHandle, remoteName, {
-          credentialsProvider: credentialProvider,
-        });
-      },
-    );
+    await withGitProgress(`Pushing to ${remoteName}…`, async (progress) => {
+      progress.report({ message: "Uploading objects…" });
+
+      await pushRemote(workspaceHandle, remoteName, {
+        credentialsProvider: credentialProvider,
+      });
+    });
 
     await vscode.window.showInformationMessage(`Pushed to "${remoteName}".`);
   });

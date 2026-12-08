@@ -1,8 +1,19 @@
 import type * as vscodeType from "vscode";
 
-import { createGlobMatcher, globBaseSegments, isGlobPattern } from "../shared/glob.js";
+import { createGlobMatcher, globBaseSegments, isGlobPattern } from "../../shared/glob.js";
 
-import type { ParsedReadRequests, ReadRequest } from "./protocol.js";
+import { recordKnownFile } from "../freshness.js";
+
+import { buildGitDiff } from "./gitDiff.js";
+
+import type {
+  GitDiffRequest,
+  ListRequest,
+  ParsedContextRequests,
+  ParsedReadRequests,
+  ReadRequest,
+  SearchRequest,
+} from "./protocol.js";
 
 /*
  * Workspace reader for chat READ requests.
@@ -51,17 +62,25 @@ export type ReadOptions = {
   maxFiles: number;
   maxTotalBytes: number;
   maxFileBytes: number;
+  maxSearchResults: number;
   allowSecrets: boolean;
   exclude: string[];
+  workspaceHandle?: FileSystemDirectoryHandle;
 };
 
 export type ReadResult = {
   content: string;
   fileCount: number;
+  listCount: number;
+  searchCount: number;
+  diffCount: number;
   bytes: number;
   warnings: string[];
   truncated: boolean;
 };
+
+type ContextRequests = ParsedReadRequests &
+  Partial<Pick<ParsedContextRequests, "lists" | "searches" | "gitDiffs">>;
 
 type ResolvedEntry = {
   uri: vscodeType.Uri;
@@ -381,13 +400,294 @@ function lineRange(
   };
 }
 
+async function resolveRootOrEntry(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  path: string,
+): Promise<ResolvedEntry | undefined> {
+  if (path === "." || path === "") {
+    return { uri: rootUri, path: "", type: "directory" };
+  }
+
+  return resolveEntry(vscode, rootUri, path);
+}
+
+function packageNameCandidate(path: string): boolean {
+  return /^@[a-z0-9._-]+\/[a-z0-9._-]+$/i.test(path) || /^[a-z0-9][a-z0-9._-]*$/i.test(path);
+}
+
+async function resolvePackageReadme(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  path: string,
+): Promise<ResolvedEntry | undefined> {
+  if (!packageNameCandidate(path)) {
+    return undefined;
+  }
+
+  for (const candidate of [
+    `node_modules/${path}/README.md`,
+    `node_modules/${path}/readme.md`,
+    `node_modules/${path}/package.json`,
+  ]) {
+    const resolved = await resolveEntry(vscode, rootUri, candidate);
+
+    if (resolved?.type === "file") {
+      return resolved;
+    }
+  }
+
+  return undefined;
+}
+
+async function buildListSection(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  request: ListRequest,
+  options: ReadOptions,
+  isExcluded: (path: string) => boolean,
+  notes: string[],
+): Promise<{ section?: string; truncated: boolean }> {
+  const resolved = await resolveRootOrEntry(vscode, rootUri, request.path);
+
+  if (resolved == null) {
+    notes.push(`LIST path not found: \`${request.path}\`.`);
+
+    return { truncated: false };
+  }
+
+  if (resolved.type !== "directory") {
+    notes.push(`LIST path is not a directory: \`${request.path}\`.`);
+
+    return { truncated: false };
+  }
+
+  const entries: string[] = [];
+  let truncated = false;
+
+  if (request.recursive) {
+    const state: WalkState = {
+      files: [],
+      secretPaths: new Set(),
+      visitedDirectories: 0,
+      truncated: false,
+    };
+
+    await walkForFiles(
+      vscode,
+      resolved.uri,
+      resolved.path,
+      (path) => !isExcluded(path),
+      options,
+      state,
+    );
+
+    truncated = state.truncated;
+    entries.push(...state.files.slice(0, 500));
+
+    if (state.files.length > 500) {
+      truncated = true;
+      notes.push(`LIST stopped at 500 entries; request a narrower directory.`);
+    }
+  } else {
+    let directoryEntries: Array<[string, vscodeType.FileType]>;
+
+    try {
+      directoryEntries = await vscode.workspace.fs.readDirectory(resolved.uri);
+    } catch {
+      notes.push(`Could not list directory: \`${request.path}\`.`);
+
+      return { truncated: false };
+    }
+
+    directoryEntries.sort(([left], [right]) => left.localeCompare(right));
+
+    for (const [name, type] of directoryEntries) {
+      const isDirectory = (type & vscode.FileType.Directory) !== 0;
+      const childPath = resolved.path === "" ? name : `${resolved.path}/${name}`;
+
+      if (isDirectory && EXCLUDED_DIRECTORY_NAMES.has(name.toLowerCase())) {
+        continue;
+      }
+
+      if (isExcluded(childPath) || (isDirectory && isExcluded(`${childPath}/`))) {
+        continue;
+      }
+
+      entries.push(isDirectory ? `${name}/` : name);
+
+      if (entries.length >= 500) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  if (entries.length === 0) {
+    notes.push(`No entries under: \`${request.path}\`.`);
+
+    return { truncated };
+  }
+
+  const heading = request.recursive
+    ? `## Directory \`${request.path}\` (recursive)`
+    : `## Directory \`${request.path}\``;
+
+  return {
+    section: `${heading}\n\n${fencedBlock("text", entries.join("\n"))}`,
+    truncated,
+  };
+}
+
+async function buildSearchSection(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  request: SearchRequest,
+  options: ReadOptions,
+  isExcluded: (path: string) => boolean,
+  notes: string[],
+): Promise<{ section?: string; truncated: boolean }> {
+  const includeMatchers: Array<(path: string) => boolean> = [];
+
+  for (const pattern of request.include) {
+    try {
+      includeMatchers.push(createGlobMatcher(pattern));
+    } catch (error) {
+      notes.push(
+        `Ignored invalid SEARCH include \`${pattern}\`: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  const excludeMatchers: Array<(path: string) => boolean> = [];
+
+  for (const pattern of request.exclude) {
+    try {
+      excludeMatchers.push(createGlobMatcher(pattern));
+    } catch (error) {
+      notes.push(
+        `Ignored invalid SEARCH exclude \`${pattern}\`: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  let regex: RegExp | undefined;
+
+  if (request.regex) {
+    try {
+      regex = new RegExp(request.query, request.caseSensitive ? "" : "i");
+    } catch (error) {
+      notes.push(`Invalid SEARCH regex: ${error instanceof Error ? error.message : String(error)}`);
+
+      return { truncated: false };
+    }
+  }
+
+  const state: WalkState = {
+    files: [],
+    secretPaths: new Set(),
+    visitedDirectories: 0,
+    truncated: false,
+  };
+
+  await walkForFiles(
+    vscode,
+    rootUri,
+    "",
+    (path) =>
+      !isExcluded(path) &&
+      (includeMatchers.length === 0 || includeMatchers.some((matcher) => matcher(path))) &&
+      !excludeMatchers.some((matcher) => matcher(path)),
+    options,
+    state,
+  );
+
+  const maxResults = Math.max(1, Math.min(request.maxResults, options.maxSearchResults, 1000));
+  const matches: string[] = [];
+  let truncated = state.truncated;
+  const normalizedQuery = request.caseSensitive ? request.query : request.query.toLowerCase();
+
+  for (const path of state.files) {
+    if (matches.length >= maxResults) {
+      truncated = true;
+      break;
+    }
+
+    const segments = safeSegments(path);
+
+    if (segments == null) {
+      continue;
+    }
+
+    const uri = vscode.Uri.joinPath(rootUri, ...segments);
+    const stat = await statOrUndefined(vscode, uri);
+
+    if (stat == null || (stat.type & vscode.FileType.File) === 0) {
+      continue;
+    }
+
+    if (stat.size > options.maxFileBytes) {
+      continue;
+    }
+
+    const read = await readTextFile(vscode, uri);
+
+    if (read?.text == null || looksBinary(read.bytes)) {
+      continue;
+    }
+
+    const lines = read.text.replace(/\r\n?/g, "\n").split("\n");
+
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      const hit =
+        regex != null
+          ? regex.test(line)
+          : (request.caseSensitive ? line : line.toLowerCase()).includes(normalizedQuery);
+
+      if (!hit) {
+        continue;
+      }
+
+      matches.push(`- \`${path}:${index + 1}\`: ${line.trim().slice(0, 200)}`);
+
+      if (matches.length >= maxResults) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  if (matches.length >= maxResults) {
+    notes.push(`SEARCH stopped at ${maxResults} matching line(s); narrow the query or include.`);
+  }
+
+  if (matches.length === 0) {
+    notes.push(`SEARCH found no matches for \`${request.query}\`.`);
+
+    return { truncated };
+  }
+
+  return {
+    section: `## Search \`${request.query}\`\n\n${matches.join("\n")}`,
+    truncated,
+  };
+}
+
 export async function buildReadResponse(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
-  parsed: ParsedReadRequests,
+  parsed: ContextRequests,
   options: ReadOptions,
 ): Promise<ReadResult> {
   const notes = [...parsed.warnings];
+  const lists = parsed.lists ?? [];
+  const searches = parsed.searches ?? [];
+  const gitDiffs = parsed.gitDiffs ?? [];
   const candidates: Candidate[] = [];
   const seenCandidates = new Set<string>();
   const secretPaths = new Set<string>();
@@ -420,6 +720,28 @@ export async function buildReadResponse(
 
   for (const request of dedupeRequests(parsed.requests)) {
     let requestPath = request.path;
+
+    /*
+     * A bare package name (`solid-js` or `@scope/pkg`) reads the package
+     * README from node_modules. Prefer a real workspace path of the same name.
+     */
+    if (!isGlobPattern(requestPath)) {
+      const direct = await resolveEntry(vscode, rootUri, requestPath);
+
+      if (direct == null) {
+        const packageReadme = await resolvePackageReadme(vscode, rootUri, requestPath);
+
+        if (packageReadme != null) {
+          addCandidate({
+            path: packageReadme.path,
+            startLine: request.startLine,
+            endLine: request.endLine,
+          });
+
+          continue;
+        }
+      }
+    }
 
     if (isGlobPattern(requestPath)) {
       /*
@@ -662,9 +984,85 @@ export async function buildReadResponse(
         ? `## \`${candidate.path}\` (lines ${range.start}-${range.end} of ${range.total})`
         : `## \`${candidate.path}\``;
 
+    if (range == null) {
+      recordKnownFile(candidate.path, read.text);
+    }
+
     sections.push(`${heading}\n\n${fencedBlock(languageForPath(candidate.path), text)}`);
     fileCount += 1;
     totalBytes += byteLength;
+  }
+
+  let listCount = 0;
+  let searchCount = 0;
+  let diffCount = 0;
+
+  const addExtraSection = (section: string | undefined, kind: "list" | "search" | "diff"): void => {
+    if (section == null) {
+      return;
+    }
+
+    const size = new TextEncoder().encode(section).byteLength;
+
+    if (totalBytes + size > options.maxTotalBytes) {
+      truncated = true;
+      notes.push(
+        `Stopped before a ${kind} section to stay under ${formatBytes(options.maxTotalBytes)}.`,
+      );
+
+      return;
+    }
+
+    sections.push(section);
+    totalBytes += size;
+
+    if (kind === "list") {
+      listCount += 1;
+    } else if (kind === "search") {
+      searchCount += 1;
+    } else {
+      diffCount += 1;
+    }
+  };
+
+  for (const request of lists) {
+    const result = await buildListSection(vscode, rootUri, request, options, isExcluded, notes);
+
+    if (result.truncated) {
+      truncated = true;
+    }
+
+    addExtraSection(result.section, "list");
+  }
+
+  for (const request of searches) {
+    const result = await buildSearchSection(vscode, rootUri, request, options, isExcluded, notes);
+
+    if (result.truncated) {
+      truncated = true;
+    }
+
+    addExtraSection(result.section, "search");
+  }
+
+  for (const request of gitDiffs) {
+    const result = await buildGitDiff(
+      vscode,
+      rootUri,
+      options.workspaceHandle,
+      request.paths,
+      options.allowSecrets,
+    );
+
+    notes.push(...result.notes);
+
+    if (result.truncated) {
+      truncated = true;
+    }
+
+    if (result.text !== "") {
+      addExtraSection(result.text, "diff");
+    }
   }
 
   if (secretPaths.size > 0) {
@@ -682,12 +1080,28 @@ export async function buildReadResponse(
 
   if (truncated) {
     notes.push(
-      `Truncated at ${options.maxFiles} file(s) / ${formatBytes(options.maxTotalBytes)}. ` +
-        "Request a narrower glob or line ranges for the rest.",
+      `Some content was omitted due to file, byte or traversal limits. ` +
+        "Refine the request for the rest.",
     );
   }
 
-  const header = ["# Requested context", "", `${fileCount} file(s) · ${formatBytes(totalBytes)}`];
+  const counts = [`${fileCount} file(s)`];
+
+  if (listCount > 0) {
+    counts.push(`${listCount} listing(s)`);
+  }
+
+  if (searchCount > 0) {
+    counts.push(`${searchCount} search(es)`);
+  }
+
+  if (diffCount > 0) {
+    counts.push(`${diffCount} diff(s)`);
+  }
+
+  counts.push(formatBytes(totalBytes));
+
+  const header = ["# Requested context", "", counts.join(" · ")];
 
   if (sections.length > 0) {
     header.push("", sections.join("\n\n"));
@@ -700,6 +1114,9 @@ export async function buildReadResponse(
   return {
     content: `${header.join("\n")}\n`,
     fileCount,
+    listCount,
+    searchCount,
+    diffCount,
     bytes: totalBytes,
     warnings: [...new Set(notes)],
     truncated,

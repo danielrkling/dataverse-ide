@@ -15,4 +15,4 @@ export {
   globBaseSegments,
   globStartsInside,
   isGlobPattern,
-} from "../shared/glob.js";
+} from "../../shared/glob.js";

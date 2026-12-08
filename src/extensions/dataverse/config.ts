@@ -11,7 +11,7 @@ import {
 } from "../shared/configSchema.js";
 
 /*
- * dataverse.config.json - the source of truth for web resource upload
+ * dataverse/config.json - the source of truth for web resource upload
  * settings, mirroring esbuild.config.json / html.config.json /
  * tailwind.config.json. When the file is absent, these defaults apply:
  *
@@ -30,7 +30,8 @@ import {
  * file: watchDebounceMs and configPath.
  */
 
-const CONFIG_FILE_NAME = "dataverse.config.json";
+const CONFIG_FILE_NAME = "dataverse/config.json";
+export const LEGACY_CONFIG_FILE_NAME = "dataverse.config.json";
 
 export const CONFIG_PATH_OPTIONS: ConfigPathOptions = {
   section: "dataverseIde.dataverse",
@@ -80,7 +81,7 @@ export const DATAVERSE_DEFAULT_CONFIG: DataverseConfig = v.parse(DATAVERSE_CONFI
 
 /*
  * Resolve the config file location against the dataverseIde.dataverse.configPath
- * setting (workspace-relative; default dataverse.config.json).
+ * setting (workspace-relative; default dataverse/config.json).
  */
 export function configFilePath(vscode: typeof vscodeType, rootUri: vscodeType.Uri): vscodeType.Uri {
   return configFilePathFor(vscode, rootUri, CONFIG_PATH_OPTIONS);
@@ -96,13 +97,24 @@ export async function readDataverseConfig(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
 ): Promise<{ text: string | null; config: DataverseConfig }> {
+  const candidates = [
+    configFilePath(vscode, rootUri),
+    vscode.Uri.joinPath(rootUri, LEGACY_CONFIG_FILE_NAME),
+  ];
   let text: string | null = null;
 
-  try {
-    const bytes = await vscode.workspace.fs.readFile(configFilePath(vscode, rootUri));
+  for (const uri of candidates) {
+    try {
+      const bytes = await vscode.workspace.fs.readFile(uri);
 
-    text = new TextDecoder().decode(bytes);
-  } catch {
+      text = new TextDecoder().decode(bytes);
+      break;
+    } catch {
+      // Try the next location.
+    }
+  }
+
+  if (text == null) {
     return { text: null, config: { ...DATAVERSE_DEFAULT_CONFIG } };
   }
 

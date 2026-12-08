@@ -25,7 +25,7 @@ CSS, images, icons) and you want to deploy without the Power Apps CLI or a deskt
 
 ## Quick start
 
-1. Run `Dataverse: Open dataverse.config.json`. On first use the file is scaffolded with the
+1. Run `Dataverse: Open dataverse/config.json`. On first use the file is scaffolded with the
    defaults and opened.
 2. Set at least a prefix and the files you want to upload:
 
@@ -49,19 +49,27 @@ The web resource name is `<prefix>/<path relative to uploadRoot>`. With the conf
 
 ## Commands
 
-| Command                                               | What it does                                                                                                                |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `Dataverse: Upload Configured Web Resource Folder`    | Uploads every file matched by `files`/`exclude` under `uploadRoot`.                                                         |
-| `Dataverse: Upload Selected Files or Folders`         | Explorer context-menu upload for a specific selection.                                                                      |
-| `Dataverse: Upload Active File`                       | Uploads only the file in the active editor.                                                                                 |
-| `Dataverse: Preview Selected HTML Web Resource`       | Opens the deployed HTML resource in a browser tab. Also available on `.html`/`.htm` files in the explorer and editor title. |
-| `Dataverse: Start Watch Upload` / `Stop Watch Upload` | Watches the configured files and re-uploads the changed ones.                                                               |
-| `Dataverse: Load User Identity`                       | Resolves the signed-in user and writes their name/email to IDE and Git settings.                                            |
-| `Dataverse: Open dataverse.schema.json`               | Creates an empty schema file on first use, then opens it.                                                                   |
-| `Dataverse: Preview Schema Plan`                      | Reads the org's metadata and opens a `+`/`=`/`!` diff. Makes no changes.                                                    |
-| `Dataverse: Provision Schema (Create Only)`           | Shows the plan, asks for confirmation, then creates the missing tables/columns/lookups and publishes them.                  |
-| `Dataverse: Publish Schema Tables`                    | Publishes every table declared in `dataverse.schema.json`; useful after a failed publish.                                   |
-| `Dataverse: Open dataverse.config.json`               | Creates the config on first use, then opens it.                                                                             |
+| Command                                                 | What it does                                                                                                                |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `Dataverse: Upload Configured Web Resource Folder`      | Uploads every file matched by `files`/`exclude` under `uploadRoot`.                                                         |
+| `Dataverse: Upload Selected Files or Folders`           | Explorer context-menu upload for a specific selection.                                                                      |
+| `Dataverse: Upload Active File`                         | Uploads only the file in the active editor.                                                                                 |
+| `Dataverse: Preview Selected HTML Web Resource`         | Opens the deployed HTML resource in a browser tab. Also available on `.html`/`.htm` files in the explorer and editor title. |
+| `Dataverse: Start Watch Upload` / `Stop Watch Upload`   | Watches the configured files and re-uploads the changed ones.                                                               |
+| `Dataverse: Load User Identity`                         | Resolves the signed-in user and writes their name/email to IDE and Git settings.                                            |
+| `Dataverse: Open Legacy Schema (dataverse.schema.json)` | Opens the legacy schema file. New workspaces use `dataverse/tables/` instead.                                               |
+| `Dataverse: Preview Schema Plan`                        | Reads the org's metadata and opens a `+`/`!` diff. Unchanged components are hidden. Makes no changes.                       |
+| `Dataverse: Provision Schema (Create Only)`             | Shows the plan, asks for confirmation, then creates the missing tables/columns/lookups and publishes them.                  |
+| `Dataverse: Publish Schema Tables`                      | Publishes every table declared in the legacy schema; useful after a failed publish.                                         |
+| `Dataverse: Open dataverse/config.json`                 | Creates the upload config on first use, then opens it.                                                                      |
+| `Dataverse: Open dataverse/solution.json`               | Opens the solution config.                                                                                                  |
+| `Dataverse: Initialize Solution`                        | Creates the publisher/solution if needed and scaffolds the `dataverse/` source folder.                                      |
+| `Dataverse: Move Files into dataverse/ Folder`          | Migrates the old root config/solution files and `solution/` folder into `dataverse/`.                                       |
+| `Dataverse: Select Solution…`                           | Shows a QuickPick of visible solutions and writes the selection to `dataverse/solution.json`.                               |
+| `Dataverse: Pull Solution`                              | Reads the configured solution's supported components into the solution folder.                                              |
+| `Dataverse: Plan Solution`                              | Shows a create/update/skip/blocked plan for the solution source folder.                                                     |
+| `Dataverse: Push Solution`                              | Applies all planned solution component changes.                                                                             |
+| `Dataverse: Push Solution Component`                    | Explorer context action: pushes only the selected table, role or flow file.                                                 |
 
 From the Dataverse shell:
 
@@ -78,6 +86,13 @@ dataverse schema
 dataverse schema preview
 dataverse schema provision
 dataverse schema publish
+dataverse solution open
+dataverse solution init
+dataverse solution select
+dataverse solution list
+dataverse solution pull [name] [--force]
+dataverse solution plan
+dataverse solution push
 dataverse readme
 ```
 
@@ -85,9 +100,10 @@ Uploads print the resource count and exit non-zero when any file fails.
 
 ## Configuration
 
-`dataverse.config.json` lives at the workspace root. Point elsewhere with
+`dataverse/config.json` lives in the Dataverse source folder. Point elsewhere with
 `dataverseIde.dataverse.configPath` (workspace-relative). The file is validated by a JSON
-Schema in the editor.
+Schema in the editor. A legacy root `dataverse.config.json` is still read when the new path
+does not exist.
 
 | Key                  | Default     | Notes                                                                                                  |
 | -------------------- | ----------- | ------------------------------------------------------------------------------------------------------ |
@@ -106,6 +122,10 @@ Runtime tuning lives in settings, not the config file:
 - `dataverseIde.dataverse.configPath` — where the upload config file is read from.
 - `dataverseIde.dataverse.schemaPath` (default `dataverse.schema.json`) — where the schema
   provisioning file is read from.
+- `dataverseIde.dataverse.solutionPath` (default `dataverse/solution.json`) — where the
+  solution provisioning config is read from.
+- `dataverseIde.dataverse.solutionLocalPath` (default `dataverse/solution.local.json`) —
+  optional local connection bindings, secrets and environment overrides.
 
 ## How upload behaves
 
@@ -126,51 +146,51 @@ Runtime tuning lives in settings, not the config file:
 
 ## Provision tables and columns
 
-`dataverse.schema.json` describes custom tables and columns and gets JSON Schema validation
-in the editor. The provisioner reads the org's metadata first, shows a plan, and then
-creates only the missing components.
+Tables are declared in `dataverse/tables/<table>.json`, one table per file, and get JSON
+Schema validation in the editor. The legacy `dataverse.schema.json` format is still
+supported and uses the same table shape. The solution workflow reads the org's metadata,
+shows a plan, and creates or updates only what changed. The legacy schema commands are
+create-only.
 
 ### Quick start
 
-1. Run `Dataverse: Open dataverse.schema.json`. On first use an empty
-   `{ "tables": [] }` file is created.
+1. Run `Dataverse: Initialize Solution` or `Dataverse: Pull Solution` to create the
+   `dataverse/` folder. Add a table file such as `dataverse/tables/project.json`.
 2. Add tables and columns:
 
    ```json
    {
-     "prefix": "new_",
-     "tables": [
+     "name": "project",
+     "displayName": "Project",
+     "displayCollectionName": "Projects",
+     "primaryName": { "name": "name", "displayName": "Project Name", "maxLength": 200 },
+     "columns": [
+       { "name": "description", "type": "memo", "maxLength": 4000 },
        {
-         "name": "project",
-         "displayName": "Project",
-         "displayCollectionName": "Projects",
-         "primaryName": { "name": "name", "displayName": "Project Name", "maxLength": 200 },
-         "columns": [
-           { "name": "description", "type": "memo", "maxLength": 4000 },
-           {
-             "name": "status",
-             "type": "choice",
-             "options": [{ "label": "Active" }, { "label": "Closed" }]
-           },
-           { "name": "budget", "type": "money", "precision": 2 },
-           { "name": "dueDate", "type": "datetime", "format": "DateOnly" },
-           {
-             "name": "serialNumber",
-             "type": "string",
-             "autoNumberFormat": "PRJ-{SEQNUM:5}"
-           },
-           { "name": "account", "type": "lookup", "target": "account" }
-         ]
-       }
+         "name": "status",
+         "type": "choice",
+         "options": [{ "label": "Active" }, { "label": "Closed" }]
+       },
+       { "name": "budget", "type": "money", "precision": 2 },
+       { "name": "dueDate", "type": "datetime", "format": "DateOnly" },
+       {
+         "name": "serialNumber",
+         "type": "string",
+         "autoNumberFormat": "PRJ-{SEQNUM:5}"
+       },
+       { "name": "account", "type": "lookup", "target": "account" }
      ]
    }
    ```
 
-3. Run `Dataverse: Preview Schema Plan`. A markdown diff opens with `+` create, `=` already
-   present, and `!` conflict. The same text is written to the output channel.
-4. Run `Dataverse: Provision Schema (Create Only)`, review the plan, and confirm. The
-   extension creates missing tables, columns and lookups, then publishes the changed
-   tables once.
+3. Run `Dataverse: Plan Solution`. A markdown diff opens with `+` create, `~` update and
+   `!` conflict. Unchanged components are counted in the summary but hidden from the diff.
+   The same text is written to the output channel.
+4. Run `Dataverse: Push Solution`, review the plan, and confirm. The extension creates or
+   updates the tables, columns and lookups, then publishes the changed tables.
+
+The legacy `dataverse.schema.json` file (a `{ "tables": [...] }` document) can still be
+used with `Dataverse: Preview Schema Plan` and `Dataverse: Provision Schema (Create Only)`.
 
 ### Naming and the publisher prefix
 
@@ -178,40 +198,222 @@ creates only the missing components.
 `"prefix": "new_"`, the logical name is `new_project` (schema name `new_Project`) and the
 primary name column is `new_name` (`new_Name`).
 
-The prefix is taken from `dataverse.config.json` unless `dataverse.schema.json` sets its
-own `prefix`. This matters when the web resource prefix (`dv_ide`) and the Dataverse
-publisher prefix (`new_`) are different: set `"prefix": "new_"` in the schema file.
-The schema file's `solution` key likewise overrides the configured solution.
+The prefix is taken from `dataverse/solution.json` (`publisher.prefix`) for the per-table
+files. For the legacy `dataverse.schema.json`, it comes from the file's own `prefix` or from
+`dataverse/config.json`. This matters when the web resource prefix (`dv_ide`) and the
+Dataverse publisher prefix (`new_`) are different.
 
-The prefix should match the publisher of the solution in `dataverse.config.json`. Dataverse
+The prefix should match the publisher of the solution in `dataverse/config.json`. Dataverse
 only checks that a customization prefix is present, not that it matches the publisher, so a
 wrong prefix creates inconsistent metadata. The caller needs System Customizer or System
 Administrator.
 
-### Supported column types
+### Table options
 
-| `type`        | Notes                                                                                                         |
-| ------------- | ------------------------------------------------------------------------------------------------------------- |
-| `string`      | `maxLength` 1–4000 (default 200), `format` (default `Text`), optional `autoNumberFormat`.                     |
-| `memo`        | `maxLength` 1–1048576 (default 2000), `format` (default `TextArea`).                                          |
-| `integer`     | Optional `minValue` / `maxValue`.                                                                             |
-| `bigint`      | 64-bit integer.                                                                                               |
-| `decimal`     | `precision` 0–10 (default 2), optional `minValue` / `maxValue`.                                               |
-| `money`       | Currency column. By default precision follows the transaction currency; set `precision` to use a fixed value. |
-| `boolean`     | Optional `trueLabel`, `falseLabel`, `defaultValue`.                                                           |
-| `datetime`    | `format` is `DateOnly` (default) or `DateAndTime`.                                                            |
-| `choice`      | Local choice; `options` is required. Values auto-start at `100000000`.                                        |
-| `multichoice` | Multi-select local choice; same `options` rules.                                                              |
-| `lookup`      | Requires `target`; creates a one-to-many relationship and its lookup column.                                  |
+The same table shape is used by `dataverse/tables/<table>.json`, `dataverse/tables.json`
+(legacy single-file mode) and the legacy `dataverse.schema.json` `tables` array.
 
-Common keys: `displayName`, `description`, `required`, `format`, `minValue`, `maxValue`,
-`precision`, `options`, `optionSetBase`, `target`, `relationshipName`, and
-`autoNumberFormat`. `relationshipName` overrides the generated relationship schema name (for
-example `new_project_new_account`).
+| Key                     | Type                                     | Default                                | Notes                                                                                   |
+| ----------------------- | ---------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------- |
+| `name`                  | string                                   | required                               | Short name after the publisher prefix. Starts with a letter; letters, digits, `_` only. |
+| `displayName`           | string                                   | humanized `name`                       |                                                                                         |
+| `displayCollectionName` | string                                   | `${displayName}s`                      |                                                                                         |
+| `description`           | string                                   | —                                      |                                                                                         |
+| `ownership`             | `UserOwned` \| `OrganizationOwned`       | `UserOwned`                            | Organization-owned tables only accept `Global` role depth.                              |
+| `sync`                  | `create-only` \| `additive` \| `replace` | solution default                       | Inherited by columns. Defaults to `defaults.tableSync` in `solution.json` (`additive`). |
+| `primaryName`           | object                                   | `{ "name": "name", "maxLength": 200 }` | Primary name column. See below.                                                         |
+| `columns`               | array                                    | `[]`                                   | Column definitions.                                                                     |
 
-`target` may be a table declared in the same file (short name, for example `project`) or
-an existing table logical name (for example `account`). Lookup columns assume the target's
-primary key is `<logicalname>id`.
+`primaryName` keys:
+
+| Key                | Type    | Default        | Notes                                            |
+| ------------------ | ------- | -------------- | ------------------------------------------------ |
+| `name`             | string  | `name`         | Short name after the publisher prefix.           |
+| `displayName`      | string  | humanized name |                                                  |
+| `description`      | string  | —              |                                                  |
+| `maxLength`        | integer | `200`          | 1–4000.                                          |
+| `autoNumberFormat` | string  | —              | String primary names support autonumber formats. |
+
+### Column options
+
+| Key                | Applies to                   | Default                             | Notes                                                                                                                     |
+| ------------------ | ---------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `name`             | all                          | required                            | Short name after the publisher prefix. Starts with a letter; letters, digits, `_` only.                                   |
+| `type`             | all                          | required                            | See the type table below.                                                                                                 |
+| `sync`             | all                          | table `sync`                        | `create-only`, `additive` or `replace`.                                                                                   |
+| `displayName`      | all                          | humanized name                      |                                                                                                                           |
+| `description`      | all                          | —                                   |                                                                                                                           |
+| `required`         | all                          | `false`                             | Creates `ApplicationRequired`; existing `SystemRequired` is treated as required.                                          |
+| `maxLength`        | `string`, `memo`             | `200` / `2000`                      | `string` 1–4000; `memo` 1–1048576.                                                                                        |
+| `format`           | `string`, `memo`, `datetime` | `Text` / `TextArea` / `DateOnly`    | Dataverse format name. Common values: `Text`, `Email`, `Url`, `Phone`, `TextArea`, `RichText`, `DateOnly`, `DateAndTime`. |
+| `minValue`         | `integer`, `decimal`         | —                                   | Not currently applied to `bigint` or `money`.                                                                             |
+| `maxValue`         | `integer`, `decimal`         | —                                   | Not currently applied to `bigint` or `money`.                                                                             |
+| `precision`        | `decimal`, `money`           | decimal `2`; money follows currency | 0–10 for `decimal`. For `money`, setting it uses fixed precision instead of the transaction currency.                     |
+| `trueLabel`        | `boolean`                    | `True`                              |                                                                                                                           |
+| `falseLabel`       | `boolean`                    | `False`                             |                                                                                                                           |
+| `defaultValue`     | `boolean`                    | `false`                             |                                                                                                                           |
+| `options`          | `choice`, `multichoice`      | `[]`                                | Required for choices. Each item is `{ "label": string, "value"?: non-negative integer }`.                                 |
+| `optionSetBase`    | `choice`, `multichoice`      | `100000000`                         | Non-negative starting value for a **new** choice column. Existing columns use the next free value.                        |
+| `target`           | `lookup`                     | required                            | Short name of a table in the solution, or an existing logical name such as `account`.                                     |
+| `relationshipName` | `lookup`                     | `<table>_<column>`                  | Must start with the publisher prefix and be at most 100 characters.                                                       |
+| `autoNumberFormat` | `string`                     | —                                   | Requires the `string` format to be `Text`. See the autonumber section.                                                    |
+
+### Column type notes
+
+| `type`        | Notes                                                                                                                                                          |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `string`      | `maxLength` 1–4000 (default 200), `format` (default `Text`), optional `autoNumberFormat`.                                                                      |
+| `memo`        | `maxLength` 1–1048576 (default 2000), `format` (default `TextArea`).                                                                                           |
+| `integer`     | Optional `minValue` / `maxValue`.                                                                                                                              |
+| `bigint`      | 64-bit integer. No other type-specific options are applied.                                                                                                    |
+| `decimal`     | `precision` 0–10 (default 2), optional `minValue` / `maxValue`.                                                                                                |
+| `money`       | Currency column. By default precision follows the transaction currency; set `precision` to use a fixed value. `minValue`/`maxValue` are not currently applied. |
+| `boolean`     | Optional `trueLabel`, `falseLabel`, `defaultValue`.                                                                                                            |
+| `datetime`    | `format` is `DateOnly` (default) or `DateAndTime`.                                                                                                             |
+| `choice`      | Local choice; `options` is required. Values auto-start at `optionSetBase` (`100000000`).                                                                       |
+| `multichoice` | Multi-select local choice; same `options` rules.                                                                                                               |
+| `lookup`      | Requires `target`; creates a one-to-many relationship and its lookup column.                                                                                   |
+
+### Sync modes
+
+- `create-only` — create missing tables/columns/options, never update an existing column.
+- `additive` — update display name/description/required, increase max length, add missing
+  options and update existing option labels. Extra remote options are left alone.
+- `replace` — exact-sync choice options, including deleting extras and reordering. Also
+  applies destructive metadata changes that Dataverse allows.
+
+New columns are always created regardless of `sync`. Existing columns are updated only when
+their table or column `sync` is not `create-only`. A table-level `sync` applies to every
+column unless the column has its own `sync`.
+
+### Choice options
+
+```json
+{
+  "name": "status",
+  "type": "choice",
+  "sync": "replace",
+  "options": [
+    { "label": "Active", "value": 100000000 },
+    { "label": "Closed", "value": 100000001 },
+    { "label": "Pending" }
+  ]
+}
+```
+
+- `label` is required and must be non-empty.
+- `value` is optional and must be a non-negative integer. Values must be unique within the
+  column.
+- For a new column, omitted values start at `optionSetBase`.
+- For an existing column, `value` is the stable identity. Keep the value when renaming a
+  label. If a value is omitted, the planner matches by label and allocates the next free
+  value for a genuinely new option.
+- `replace` deletes options that are not in the file. `additive` leaves them alone.
+- Global choice columns are not provisioned by this workflow; convert them to local choices
+  or manage the global choice separately.
+
+### Lookups
+
+```json
+{
+  "name": "account",
+  "type": "lookup",
+  "target": "account",
+  "relationshipName": "new_project_account"
+}
+```
+
+`target` may be a table declared in the solution (short name, for example `project`) or an
+existing table logical name (for example `account`). Lookup columns assume the target's
+primary key is `<logicalname>id`. `relationshipName` overrides the generated relationship
+schema name. Existing lookups are skipped; delete and recreate the lookup to change its
+target.
+
+### Full table example
+
+```json
+{
+  "name": "project",
+  "displayName": "Project",
+  "displayCollectionName": "Projects",
+  "description": "Project records",
+  "ownership": "UserOwned",
+  "sync": "additive",
+  "primaryName": {
+    "name": "name",
+    "displayName": "Project Name",
+    "description": "Primary name",
+    "maxLength": 200
+  },
+  "columns": [
+    {
+      "name": "code",
+      "type": "string",
+      "displayName": "Code",
+      "maxLength": 100,
+      "format": "Text",
+      "autoNumberFormat": "PRJ-{SEQNUM:5}"
+    },
+    {
+      "name": "description",
+      "type": "memo",
+      "maxLength": 4000,
+      "format": "TextArea"
+    },
+    {
+      "name": "status",
+      "type": "choice",
+      "required": true,
+      "sync": "replace",
+      "options": [
+        { "label": "Active", "value": 100000000 },
+        { "label": "Closed", "value": 100000001 }
+      ]
+    },
+    {
+      "name": "tags",
+      "type": "multichoice",
+      "options": [{ "label": "Urgent" }, { "label": "Billable" }]
+    },
+    {
+      "name": "budget",
+      "type": "money",
+      "precision": 2
+    },
+    {
+      "name": "score",
+      "type": "decimal",
+      "precision": 2,
+      "minValue": 0,
+      "maxValue": 100
+    },
+    {
+      "name": "count",
+      "type": "integer",
+      "minValue": 0,
+      "maxValue": 1000
+    },
+    {
+      "name": "active",
+      "type": "boolean",
+      "trueLabel": "Active",
+      "falseLabel": "Inactive",
+      "defaultValue": false
+    },
+    {
+      "name": "dueDate",
+      "type": "datetime",
+      "format": "DateOnly"
+    },
+    {
+      "name": "account",
+      "type": "lookup",
+      "target": "account",
+      "relationshipName": "new_project_account"
+    }
+  ]
+}
+```
 
 ### Autonumber columns
 
@@ -252,20 +454,20 @@ Notes:
 
 ### What the plan shows
 
-The preview is a diff:
+The preview only shows changes:
 
 ```diff
 + table new_project — Project (create — table does not exist)
 +   column new_name — Project Name (create — primary name column, created with the table)
 +   column new_description — Description (create — column does not exist)
-=   column new_status — Status (skip — column already exists)
 !   column new_account — Account (conflict — existing StringType, expected LookupType)
 ```
 
 - `+` is created by the provision command.
-- `=` is left alone because it already exists.
 - `!` is a conflict: the existing column has a different type. Conflicts block the whole
   run, so a partial schema is never applied.
+- Unchanged components are counted in the summary and hidden from the diff. A note tells
+  you how many were hidden.
 
 ### Additive-only behavior
 
@@ -309,6 +511,90 @@ deletion is a separate, deliberate action.
   not supported.
 - Metadata changes are environment-wide; use a development environment first.
 
+## Solution source provisioning
+
+`dataverse/solution.json` turns a Dataverse solution into a folder of small,
+AI-friendly source files. The folder is the source of truth for pull/plan/push.
+
+### Quick start
+
+1. Run `Dataverse: Initialize Solution` and enter a solution unique name and
+   publisher prefix. The extension creates the publisher/solution if needed and
+   writes:
+
+   ```
+   dataverse/
+     config.json
+     solution.json
+     solution.local.example.json
+     .gitignore
+     README.md
+     tables/
+     roles/
+     flows/
+     environment-variables.json
+     connection-references.json
+     .state/manifest.json
+   ```
+
+2. Run `Dataverse: Pull Solution` or `Dataverse: Select Solution…` to read an
+   existing solution.
+3. Edit the component files.
+4. Run `Dataverse: Plan Solution` to preview, then `Dataverse: Push Solution`
+   to apply.
+5. To push a single file, right-click it in Explorer and choose
+   `Dataverse: Push Solution Component`, or run
+   `dataverse solution push` from the shell.
+
+`dataverse/solution.json` controls the solution name, folder, publisher,
+version, default sync mode and template variables. There is no separate
+`schema.json`: the table source lives in `dataverse/tables/`.
+
+`dataverse/solution.local.json` is optional. It holds environment-specific
+template variable overrides, connection IDs and secret/current environment
+variable values. It is gitignored; the committed
+`dataverse/solution.local.example.json` shows the shape. Without it, variables
+fall back to `solution.json`, connection references stay unbound until you bind
+them in Power Automate, and environment variable current values are left alone.
+
+### Supported components
+
+- Tables, columns and lookups (one file per table under `dataverse/tables/`;
+  legacy `dataverse.schema.json` is still read as a fallback)
+- Security roles (`dataverse/roles/*.json`)
+- Power Automate cloud flows (`dataverse/flows/*.json`)
+- Connection references (`dataverse/connection-references.json`)
+- Environment variables (`dataverse/environment-variables.json`)
+
+Forms, views, apps, ribbons, plugins, custom APIs and canvas apps are not
+managed by this workflow. A pull records their counts in the manifest so it is
+clear what was left alone.
+
+### Column and choice updates
+
+Table provisioning is no longer purely create-only when `sync` is enabled:
+
+- `create-only` — never update an existing column.
+- `additive` — update labels/descriptions/required, widen max length, add
+  choice options and update existing option labels. Extra options are left
+  alone.
+- `replace` — exact-sync choice options: add, update, delete and reorder.
+
+Set `sync` on a table or an individual column. Choice options keep their
+`value` as the stable identity; renaming a label should keep the same value.
+Pulled choice columns always include explicit values.
+
+### Roles and flows
+
+Role files use the compact table/action/depth shape. Flow files contain the
+Logic Apps definition; connector aliases are resolved from
+`connection-references.json`. Set `activate` only after the connections are
+bound in Power Automate, or set `deactivate` to turn an existing flow off.
+
+The scaffolded `dataverse/README.md` contains examples and the common flow
+authoring rules (singular entity names on triggers, plural on actions,
+Dataverse message codes, file-column operations, and so on).
+
 ## Recipes
 
 ### Deploy the output of the esbuild extension
@@ -345,22 +631,26 @@ changes in Dataverse.
 | Symptom                                                                           | Cause and fix                                                                                                                                                                                                 |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `The dataverse extension currently requires a local workspace directory handle.`  | You are in a browser/OPFS workspace. Open a local folder.                                                                                                                                                     |
-| `Set "prefix" in dataverse.config.json before uploading.`                         | `prefix` is empty. Set a publisher prefix such as `dv_ide`.                                                                                                                                                   |
+| `Set "prefix" in dataverse/config.json before uploading.`                         | `prefix` is empty. Set a publisher prefix such as `dv_ide`.                                                                                                                                                   |
 | `"prefix" … must contain an underscore somewhere after its first two characters.` | Use the publisher prefix format (`dv_ide`), not a plain folder name.                                                                                                                                          |
 | `No dataverse.schema.json found`                                                  | Run `Dataverse: Open dataverse.schema.json` to scaffold it, or set `dataverseIde.dataverse.schemaPath`.                                                                                                       |
 | `dataverse.schema.json is invalid`                                                | Open the file: the error lists the failing key path. Fix it and run the plan again.                                                                                                                           |
-| `… is not a valid Dataverse publisher prefix`                                     | Use the publisher's customization prefix (`new_`), not the web resource prefix from `dataverse.config.json`. Add `"prefix": "new_"` to the schema file if they differ.                                        |
+| `… is not a valid Dataverse publisher prefix`                                     | Use the publisher's customization prefix (`new_`), not the web resource prefix from `dataverse/config.json`. Set `"publisher": { "prefix": "new" }` in `dataverse/solution.json` if they differ.              |
 | `Dataverse schema has N conflict(s)`                                              | An existing table/column does not match the declared type. Delete it in Dataverse, or change the schema, then run the plan again.                                                                             |
 | `403` while planning or provisioning                                              | The signed-in user needs System Customizer or System Administrator in that environment.                                                                                                                       |
 | Provisioning created some components but reported failures                        | Some creates failed after earlier ones succeeded. Open the output channel, fix the reported item, and rerun; already-created items are skipped. For a failed publish, run `Dataverse: Publish Schema Tables`. |
-| A schema change did not take effect                                               | Provisioning is additive only. Delete the existing table/column and provision again; in-place edits are not applied.                                                                                          |
+| A schema change did not take effect                                               | Check the table/column `sync` mode. `create-only` never updates; `additive` updates labels/required and adds options; `replace` also deletes/reorders options.                                                |
 | 401 / 403 from the Web API                                                        | The browser session is not signed in to that org, or the org blocks the cross-origin request when the IDE is served elsewhere. Open the IDE from the org or set `apiBaseUrl`.                                 |
 
 ## Limits
 
 - Local folder workspace only (the File System Access API handle is required).
-- The extension does not delete remote resources when a local file disappears.
-- Schema provisioning only creates tables, columns and lookups; it never updates or deletes
-  existing metadata.
+- The extension does not delete remote resources when a local file disappears. Deleting a
+  table, role or flow file does not delete the remote component.
+- The solution workflow manages custom tables and their custom columns. Standard entities in
+  a solution are inventoried but only their custom columns are candidates for pull.
+- Global choice columns are read-only in the solution workflow; manage the global choice as a
+  separate component.
+- Managed solutions and managed components cannot be pushed component-by-component.
 - Every request goes through the browser's Web API session; there is no service principal or
   token configuration in the IDE.

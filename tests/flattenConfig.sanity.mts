@@ -11,7 +11,7 @@ import {
   applyFlattenProfile,
   resolveOutputTarget,
   type FlattenSettings,
-} from "../src/extensions/flatten/config.ts";
+} from "../src/extensions/chat-bridge/flatten/config.ts";
 
 const base: FlattenSettings = {
   include: ["src"],

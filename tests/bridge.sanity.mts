@@ -5,12 +5,21 @@
  */
 import { strict as assert } from "node:assert";
 
-import { buildBridgeInstructions } from "../src/extensions/bridge/instructions.ts";
 import {
+  clearKnownFiles,
+  forgetKnownFile,
+  hasExternalChange,
+  recordKnownFile,
+} from "../src/extensions/chat-bridge/freshness.ts";
+
+import { buildBridgeInstructions } from "../src/extensions/chat-bridge/bridge/instructions.ts";
+import {
+  containsContextRequest,
   containsReadRequest,
   looksLikePatchText,
+  parseContextRequests,
   parseReadRequests,
-} from "../src/extensions/bridge/protocol.ts";
+} from "../src/extensions/chat-bridge/bridge/protocol.ts";
 
 const parsed = parseReadRequests(`Here is what I need:
 
@@ -76,10 +85,49 @@ C:/windows.ts
   assert.equal(result.warnings.length, 3);
 }
 
+// LIST / SEARCH / GIT DIFF requests.
+{
+  const context = parseContextRequests(`=== READ ===
+src/app.ts
+=== END READ ===
+
+=== LIST ===
+src
+recursive: true
+=== END LIST ===
+
+=== SEARCH ===
+query: createRecord
+include: src/**/*.ts
+exclude: **/*.test.ts
+regex: false
+case: false
+max: 50
+=== END SEARCH ===
+
+=== GIT DIFF ===
+path: src/**
+=== END GIT DIFF ===`);
+
+  assert.equal(context.requests.length, 1);
+  assert.equal(context.lists.length, 1);
+  assert.equal(context.lists[0].path, "src");
+  assert.equal(context.lists[0].recursive, true);
+  assert.equal(context.searches.length, 1);
+  assert.equal(context.searches[0].query, "createRecord");
+  assert.deepEqual(context.searches[0].include, ["src/**/*.ts"]);
+  assert.deepEqual(context.searches[0].exclude, ["**/*.test.ts"]);
+  assert.equal(context.searches[0].maxResults, 50);
+  assert.equal(context.gitDiffs.length, 1);
+  assert.deepEqual(context.gitDiffs[0].paths, ["src/**"]);
+}
+
 // Smart-paste routing.
 {
   assert.equal(containsReadRequest(`=== READ ===\nsrc/app.ts\n=== END READ ===`), true);
   assert.equal(containsReadRequest("only prose"), false);
+  assert.equal(containsContextRequest(`=== LIST ===\nsrc\n=== END LIST ===`), true);
+  assert.equal(containsContextRequest("only prose"), false);
 
   const wrappedPatch = `\`\`\`\`markdown
 ### File: src/app.ts
@@ -120,7 +168,27 @@ b
   assert.ok(instructions.includes("=== READ ==="));
   assert.ok(instructions.includes("=== END READ ==="));
   assert.ok(instructions.includes("node_modules/@scope/pkg/README.md"));
-  assert.ok(instructions.includes("Do not combine a READ block with a patch"));
+  assert.ok(instructions.includes("Do not combine a context request with a patch"));
+  assert.ok(instructions.includes("=== LIST ==="));
+  assert.ok(instructions.includes("=== SEARCH ==="));
+  assert.ok(instructions.includes("=== GIT DIFF ==="));
+}
+
+// Freshness guard only reports changes after a baseline exists, and applying
+// the new content updates the baseline (so multi-round chat edits are quiet).
+{
+  clearKnownFiles();
+  assert.equal(hasExternalChange("src/a.ts", "one"), false);
+
+  recordKnownFile("src/a.ts", "one");
+  assert.equal(hasExternalChange("src/a.ts", "one"), false);
+  assert.equal(hasExternalChange("src/a.ts", "two"), true);
+
+  recordKnownFile("src/a.ts", "two");
+  assert.equal(hasExternalChange("src/a.ts", "two"), false);
+
+  forgetKnownFile("src/a.ts");
+  assert.equal(hasExternalChange("src/a.ts", "three"), false);
 }
 
 console.log("bridge sanity checks passed.");

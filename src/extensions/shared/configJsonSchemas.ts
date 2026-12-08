@@ -4,7 +4,17 @@ import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-a
 import type { BaseIssue, BaseSchema } from "valibot";
 
 import { DATAVERSE_CONFIG_SCHEMA } from "../dataverse/config.js";
-import { DATAVERSE_SCHEMA_SCHEMA } from "../dataverse/schema.js";
+import { DATAVERSE_SCHEMA_SCHEMA, DATAVERSE_TABLE_SCHEMA } from "../dataverse/schema.js";
+import {
+  DATAVERSE_SOLUTION_CONFIG_SCHEMA,
+  DATAVERSE_SOLUTION_LOCAL_SCHEMA,
+} from "../dataverse/solution/config.js";
+import {
+  CONNECTION_REFERENCES_SCHEMA,
+  ENVIRONMENT_VARIABLES_SCHEMA,
+  FLOW_SPEC_SCHEMA,
+  ROLE_SPEC_SCHEMA,
+} from "../dataverse/solution/specs.js";
 import { ESBUILD_CONFIG_SCHEMA } from "../esbuild/config.js";
 import { HTML_CONFIG_SCHEMA } from "../html/config.js";
 import { TAILWIND_CONFIG_SCHEMA } from "../tailwind/config.js";
@@ -147,8 +157,8 @@ export function registerConfigJsonSchemas(): { dispose(): void } {
 
 export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
   schemaEntry(
-    "dataverse.config.json",
-    ["dataverse.config.json"],
+    "dataverse/config.json",
+    ["dataverse/config.json", "dataverse.config.json"],
     jsonSchemaFor(DATAVERSE_CONFIG_SCHEMA),
     {
       prefix: "Web resource name prefix (for example dv_/ide).",
@@ -167,12 +177,111 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
     jsonSchemaFor(DATAVERSE_SCHEMA_SCHEMA),
     {
       prefix:
-        "Publisher prefix for these tables/columns (for example new_). Defaults to the prefix in dataverse.config.json.",
+        "Publisher prefix for these tables/columns (for example new_). Defaults to the prefix in dataverse/config.json.",
       solution:
-        "Solution unique name to add new metadata to. Defaults to the solution in dataverse.config.json.",
+        "Solution unique name to add new metadata to. Defaults to the solution in dataverse/solution.json.",
       languageCode: "Locale ID used for labels. Defaults to 1033 (English).",
       tables:
         "Tables to create. Provisioning is additive only: existing tables and columns are skipped, never updated or deleted.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/solution.json",
+    ["dataverse/solution.json", "dataverse.solution.json"],
+    jsonSchemaFor(DATAVERSE_SOLUTION_CONFIG_SCHEMA),
+    {
+      solution: "Solution unique name used by pull/plan/push.",
+      folder: "Workspace-relative folder containing the solution component files.",
+      apiBaseUrl: "Optional Dataverse base URL; defaults to the current origin.",
+      languageCode: "Locale ID used for labels. Defaults to 1033 (English).",
+      version: "Solution version written back after a push.",
+      bumpVersion: "Optional version bump mode (none, revision or build).",
+      publisher: "Publisher used when the solution does not exist yet.",
+      defaults: "Default sync and activation behavior for components.",
+      variables: "Template variables available to flow definitions via {{NAME}}.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/solution.local.json",
+    [
+      "dataverse/solution.local.json",
+      "dataverse/solution.local.example.json",
+      "solution.local.json",
+    ],
+    jsonSchemaFor(DATAVERSE_SOLUTION_LOCAL_SCHEMA),
+    {
+      variables: "Local template variable overrides for {{NAME}} placeholders.",
+      connections: "Connection reference logical name -> environment connection ID.",
+      environmentVariables: "Environment variable schema name -> current value or secret.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/tables/*.json",
+    ["**/dataverse/tables/*.json", "**/solution/tables/*.json"],
+    jsonSchemaFor(DATAVERSE_TABLE_SCHEMA),
+    {
+      name: "Table short name (after the publisher prefix).",
+      displayName: "Table display name.",
+      sync: "create-only, additive or replace. Controls column and choice updates.",
+      primaryName: "Primary name column definition.",
+      columns: "Columns to create or update.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/roles/*.json",
+    ["**/dataverse/roles/*.json", "**/solution/roles/*.json"],
+    jsonSchemaFor(ROLE_SPEC_SCHEMA),
+    {
+      name: "Exact security role name.",
+      businessUnit: "Optional business unit name; defaults to the root business unit.",
+      syncMode: "replace exact-syncs privileges; add only merges.",
+      tables: "Table logical name -> action/depth privileges.",
+      extraPrivileges: "Raw Dataverse privilege names and depths.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/flows/*.json",
+    ["**/dataverse/flows/*.json", "**/solution/flows/*.json"],
+    jsonSchemaFor(FLOW_SPEC_SCHEMA),
+    {
+      name: "Exact cloud flow name.",
+      description: "Flow description.",
+      activate: "Activate after upsert. Connections must be bound first.",
+      deactivate: "Turn an existing flow off.",
+      adopt: "Allow updating a flow that exists outside the target solution.",
+      connectionReferences: "Optional inline connection reference overrides.",
+      definition: "Power Automate Logic Apps workflow definition.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/environment-variables.json",
+    ["**/dataverse/environment-variables.json", "**/solution/environment-variables.json"],
+    jsonSchemaFor(ENVIRONMENT_VARIABLES_SCHEMA),
+    {
+      schemaName: "Environment variable schema name.",
+      displayName: "Display name.",
+      type: "String, Number, Boolean, JSON, DataSource or Secret.",
+      defaultValue: "Default value stored on the definition.",
+      currentValue:
+        "Current value; prefer dataverse/solution.local.json for environment-specific values.",
+    },
+  ),
+
+  schemaEntry(
+    "dataverse/connection-references.json",
+    ["**/dataverse/connection-references.json", "**/solution/connection-references.json"],
+    jsonSchemaFor(CONNECTION_REFERENCES_SCHEMA),
+    {
+      logicalName: "Solution-prefixed connection reference logical name.",
+      displayName: "Display name shown in Power Apps.",
+      apiName: "Connector API name.",
+      connectorId: "Full connector path; defaults from apiName.",
     },
   ),
 
