@@ -17,8 +17,6 @@ import type { SolutionConfig, SolutionLocalConfig } from "./types.js";
 export const SOLUTION_CONFIG_FILE_NAME = "dataverse/solution.json";
 export const SOLUTION_LOCAL_FILE_NAME = "dataverse/solution.local.json";
 export const SOLUTION_FOLDER_DEFAULT = "dataverse";
-export const LEGACY_SOLUTION_CONFIG_FILE_NAME = "dataverse.solution.json";
-export const LEGACY_SOLUTION_LOCAL_FILE_NAME = "solution.local.json";
 export const SOLUTION_PATH_SETTING = "solutionPath";
 export const SOLUTION_LOCAL_PATH_SETTING = "solutionLocalPath";
 
@@ -167,24 +165,13 @@ export async function readSolutionConfig(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
 ): Promise<{ text: string | null; config: SolutionConfig }> {
-  const candidates = [
-    solutionConfigPath(vscode, rootUri),
-    vscode.Uri.joinPath(rootUri, LEGACY_SOLUTION_CONFIG_FILE_NAME),
-  ];
   let text: string | null = null;
 
-  for (const uri of candidates) {
-    try {
-      const bytes = await vscode.workspace.fs.readFile(uri);
+  try {
+    const bytes = await vscode.workspace.fs.readFile(solutionConfigPath(vscode, rootUri));
 
-      text = new TextDecoder().decode(bytes);
-      break;
-    } catch {
-      // Try the next location.
-    }
-  }
-
-  if (text == null) {
+    text = new TextDecoder().decode(bytes);
+  } catch {
     return { text: null, config: { ...DATAVERSE_SOLUTION_DEFAULT_CONFIG } };
   }
 
@@ -198,23 +185,16 @@ export async function readSolutionLocalConfig(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
 ): Promise<SolutionLocalConfig> {
-  const candidates = [
-    solutionLocalPath(vscode, rootUri),
-    vscode.Uri.joinPath(rootUri, LEGACY_SOLUTION_LOCAL_FILE_NAME),
-  ];
+  try {
+    const bytes = await vscode.workspace.fs.readFile(solutionLocalPath(vscode, rootUri));
+    const text = new TextDecoder().decode(bytes);
+    const result = v.safeParse(DATAVERSE_SOLUTION_LOCAL_SCHEMA, JSON.parse(text));
 
-  for (const uri of candidates) {
-    try {
-      const bytes = await vscode.workspace.fs.readFile(uri);
-      const text = new TextDecoder().decode(bytes);
-      const result = v.safeParse(DATAVERSE_SOLUTION_LOCAL_SCHEMA, JSON.parse(text));
-
-      if (result.success) {
-        return result.output;
-      }
-    } catch {
-      // Try the next location.
+    if (result.success) {
+      return result.output;
     }
+  } catch {
+    // Missing or invalid local config is not fatal.
   }
 
   return { variables: {}, connections: {}, environmentVariables: {} };

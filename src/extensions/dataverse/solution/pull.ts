@@ -1,13 +1,13 @@
 import type * as vscodeType from "vscode";
 
 import {
-  LEGACY_SOLUTION_CONFIG_FILE_NAME,
   readSolutionLocalConfig,
   solutionFolderUri,
   updateSolutionConfig,
   writeSolutionLocalConfig,
 } from "./config.js";
 import { DataverseSolutionClient } from "./client.js";
+import { ensureWebResourcesConfig } from "../config.js";
 import { normalizePrefix } from "../schema.js";
 import { pullEnvironmentVariable } from "./envVars.js";
 import { scaffoldSolution } from "./scaffold.js";
@@ -73,18 +73,7 @@ export async function pullSolution(
     );
   }
 
-  let legacyConfigExists = true;
-
-  try {
-    await vscode.workspace.fs.stat(vscode.Uri.joinPath(rootUri, LEGACY_SOLUTION_CONFIG_FILE_NAME));
-  } catch {
-    legacyConfigExists = false;
-  }
-
-  if (
-    !legacyConfigExists &&
-    (config.publisher.prefix !== rawPrefix || config.publisher.uniqueName == null)
-  ) {
+  if (config.publisher.prefix !== rawPrefix || config.publisher.uniqueName == null) {
     await updateSolutionConfig(vscode, rootUri, {
       publisher: {
         ...config.publisher,
@@ -95,6 +84,7 @@ export async function pullSolution(
   }
 
   await scaffoldSolution(vscode, rootUri, config);
+  await ensureWebResourcesConfig(vscode, rootUri, prefix);
 
   const manifest = await readManifest(vscode, folderUri);
   const nextManifest: SolutionManifest = {

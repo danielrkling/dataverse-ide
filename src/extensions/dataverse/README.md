@@ -19,19 +19,19 @@ CSS, images, icons) and you want to deploy without the Power Apps CLI or a deskt
 - **Be signed in to the organisation.** The IDE is normally served from the Dataverse org,
   so the API call is same-origin and reuses the existing session cookie. If you run the IDE
   locally, set `apiBaseUrl` (and make sure the org allows the cross-origin request).
-- **Choose a publisher prefix.** Dataverse web resource names need a publisher prefix such
-  as `dv_ide`. The config is rejected when `prefix` is empty or has no underscore after the
-  first two characters.
+- **Let Initialize/Pull seed the prefix.** Solution init and pull create
+  `web-resources.json` with the publisher prefix (`new` → `new_`). The config is rejected
+  when `prefix` is empty or has no underscore after the first two characters.
 
 ## Quick start
 
-1. Run `Dataverse: Open dataverse/config.json`. On first use the file is scaffolded with the
-   defaults and opened.
+1. Run `Dataverse: Open dataverse/web-resources.json`. On first use the file is scaffolded
+   with the defaults and opened.
 2. Set at least a prefix and the files you want to upload:
 
    ```json
    {
-     "prefix": "dv_ide",
+     "prefix": "new_",
      "solution": "DataverseIDE",
      "uploadRoot": "dist",
      "files": ["**/*"],
@@ -45,7 +45,7 @@ CSS, images, icons) and you want to deploy without the Power Apps CLI or a deskt
    **Output → Dataverse**.
 
 The web resource name is `<prefix>/<path relative to uploadRoot>`. With the config above,
-`dist/index.html` becomes `dv_ide/index.html`.
+`dist/index.html` becomes `new_/index.html`.
 
 ## Commands
 
@@ -61,15 +61,20 @@ The web resource name is `<prefix>/<path relative to uploadRoot>`. With the conf
 | `Dataverse: Preview Schema Plan`                        | Reads the org's metadata and opens a `+`/`!` diff. Unchanged components are hidden. Makes no changes.                       |
 | `Dataverse: Provision Schema (Create Only)`             | Shows the plan, asks for confirmation, then creates the missing tables/columns/lookups and publishes them.                  |
 | `Dataverse: Publish Schema Tables`                      | Publishes every table declared in the legacy schema; useful after a failed publish.                                         |
-| `Dataverse: Open dataverse/config.json`                 | Creates the upload config on first use, then opens it.                                                                      |
+| `Dataverse: Open dataverse/web-resources.json`          | Creates the web resource upload config on first use, then opens it.                                                         |
 | `Dataverse: Open dataverse/solution.json`               | Opens the solution config.                                                                                                  |
 | `Dataverse: Initialize Solution`                        | Creates the publisher/solution if needed and scaffolds the `dataverse/` source folder.                                      |
 | `Dataverse: Move Files into dataverse/ Folder`          | Migrates the old root config/solution files and `solution/` folder into `dataverse/`.                                       |
 | `Dataverse: Select Solution…`                           | Shows a QuickPick of visible solutions and writes the selection to `dataverse/solution.json`.                               |
 | `Dataverse: Pull Solution`                              | Reads the configured solution's supported components into the solution folder.                                              |
+| `Dataverse: Validate Solution`                          | Validates every component file locally, without calling Dataverse. Catches schema, lookup and connection-reference errors.  |
 | `Dataverse: Plan Solution`                              | Shows a create/update/skip/blocked plan for the solution source folder.                                                     |
+| `Dataverse: Plan Solution Component`                    | Explorer context action: plans only the selected table, role, flow or reference file.                                       |
 | `Dataverse: Push Solution`                              | Applies all planned solution component changes.                                                                             |
-| `Dataverse: Push Solution Component`                    | Explorer context action: pushes only the selected table, role or flow file.                                                 |
+| `Dataverse: Push Solution Component`                    | Explorer context action: pushes only the selected table, role, flow or reference file.                                      |
+| `Dataverse: Add Table`                                  | Explorer context action on `tables/`: creates and opens a starter table file.                                               |
+| `Dataverse: Add Security Role`                          | Explorer context action on `roles/`: creates and opens a starter role file.                                                 |
+| `Dataverse: Add Cloud Flow`                             | Explorer context action on `flows/`: creates and opens a starter flow file.                                                 |
 
 From the Dataverse shell:
 
@@ -100,20 +105,27 @@ Uploads print the resource count and exit non-zero when any file fails.
 
 ## Configuration
 
-`dataverse/config.json` lives in the Dataverse source folder. Point elsewhere with
-`dataverseIde.dataverse.configPath` (workspace-relative). The file is validated by a JSON
-Schema in the editor. A legacy root `dataverse.config.json` is still read when the new path
-does not exist.
+`dataverse/web-resources.json` is the **optional** web resource upload config. It lives in
+the Dataverse source folder and is only needed when you upload local files as web resources;
+solution pull/plan/push work without it. `Initialize Solution` and `Pull Solution` create it
+automatically with `prefix` derived from the publisher prefix (`new` becomes `new_`). Point
+elsewhere with `dataverseIde.dataverse.configPath` (workspace-relative). The file is
+validated by a JSON Schema in the editor. A legacy root `dataverse.config.json` is still
+read when the new path does not exist.
 
-| Key                  | Default     | Notes                                                                                                  |
-| -------------------- | ----------- | ------------------------------------------------------------------------------------------------------ |
-| `prefix`             | `""`        | Required. Web resource prefix, for example `dv_ide`.                                                   |
-| `solution`           | —           | Optional unique solution name. When set, uploads are added to that solution.                           |
-| `uploadRoot`         | `""`        | Workspace-relative folder that paths are taken from. Empty means the workspace root. `..` is rejected. |
-| `files`              | `["**/*"]`  | Glob list relative to `uploadRoot`.                                                                    |
-| `exclude`            | `[]`        | Glob list relative to `uploadRoot`.                                                                    |
-| `publishAfterUpload` | `true`      | Publish after a completely successful upload.                                                          |
-| `apiBaseUrl`         | same origin | Organisation base URL when the IDE is not served from the org.                                         |
+| Key                  | Default     | Notes                                                                                                   |
+| -------------------- | ----------- | ------------------------------------------------------------------------------------------------------- |
+| `prefix`             | seeded      | Required for uploads. Web resource name prefix, for example `new_`. Seeded from `publisher.prefix`.     |
+| `solution`           | —           | Optional unique solution name. Falls back to `solution.json`, then uploads are not added to a solution. |
+| `uploadRoot`         | `""`        | Workspace-relative folder that paths are taken from. Empty means the workspace root. `..` is rejected.  |
+| `files`              | `["**/*"]`  | Glob list relative to `uploadRoot`.                                                                     |
+| `exclude`            | `[]`        | Glob list relative to `uploadRoot`.                                                                     |
+| `publishAfterUpload` | `true`      | Publish after a completely successful upload.                                                           |
+| `apiBaseUrl`         | same origin | Organisation base URL. Falls back to `solution.json` when omitted.                                      |
+
+`solution` and `apiBaseUrl` default to the values in `dataverse/solution.json`, so you do not
+need to repeat them here. `prefix` is seeded from `solution.json`'s `publisher.prefix`
+(`new` → `new_`) when the file is first created, then can be edited independently.
 
 Runtime tuning lives in settings, not the config file:
 
@@ -147,10 +159,8 @@ Runtime tuning lives in settings, not the config file:
 ## Provision tables and columns
 
 Tables are declared in `dataverse/tables/<table>.json`, one table per file, and get JSON
-Schema validation in the editor. The legacy `dataverse.schema.json` format is still
-supported and uses the same table shape. The solution workflow reads the org's metadata,
-shows a plan, and creates or updates only what changed. The legacy schema commands are
-create-only.
+Schema validation in the editor. The solution workflow reads the org's metadata, shows a
+plan, and creates or updates only what changed.
 
 ### Quick start
 
@@ -200,18 +210,17 @@ primary name column is `new_name` (`new_Name`).
 
 The prefix is taken from `dataverse/solution.json` (`publisher.prefix`) for the per-table
 files. For the legacy `dataverse.schema.json`, it comes from the file's own `prefix` or from
-`dataverse/config.json`. This matters when the web resource prefix (`dv_ide`) and the
-Dataverse publisher prefix (`new_`) are different.
+`dataverse/web-resources.json`. This matters when the web resource prefix (`new_`) and the
+Dataverse publisher prefix (`new`) are different.
 
-The prefix should match the publisher of the solution in `dataverse/config.json`. Dataverse
+The prefix should match the publisher of the solution in `dataverse/solution.json`. Dataverse
 only checks that a customization prefix is present, not that it matches the publisher, so a
 wrong prefix creates inconsistent metadata. The caller needs System Customizer or System
 Administrator.
 
 ### Table options
 
-The same table shape is used by `dataverse/tables/<table>.json`, `dataverse/tables.json`
-(legacy single-file mode) and the legacy `dataverse.schema.json` `tables` array.
+Each file in `dataverse/tables/` uses this shape.
 
 | Key                     | Type                                     | Default                                | Notes                                                                                   |
 | ----------------------- | ---------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -524,10 +533,8 @@ AI-friendly source files. The folder is the source of truth for pull/plan/push.
 
    ```
    dataverse/
-     config.json
      solution.json
-     solution.local.example.json
-     .gitignore
+     web-resources.json   # created with the publisher prefix (new -> new_)
      README.md
      tables/
      roles/
@@ -539,12 +546,15 @@ AI-friendly source files. The folder is the source of truth for pull/plan/push.
 
 2. Run `Dataverse: Pull Solution` or `Dataverse: Select Solution…` to read an
    existing solution.
-3. Edit the component files.
-4. Run `Dataverse: Plan Solution` to preview, then `Dataverse: Push Solution`
-   to apply.
-5. To push a single file, right-click it in Explorer and choose
-   `Dataverse: Push Solution Component`, or run
-   `dataverse solution push` from the shell.
+3. Edit the component files. Right-click `dataverse/tables`, `dataverse/roles` or
+   `dataverse/flows` and choose the matching **Add** action to create a starter
+   file.
+4. Run `Dataverse: Validate Solution` for fast local feedback, then
+   `Dataverse: Plan Solution` to preview and `Dataverse: Push Solution` to
+   apply.
+5. To plan or push a single file, right-click it in Explorer and choose
+   `Dataverse: Plan Solution Component` or `Dataverse: Push Solution Component`,
+   or run `dataverse solution push` from the shell.
 
 `dataverse/solution.json` controls the solution name, folder, publisher,
 version, default sync mode and template variables. There is no separate
@@ -552,15 +562,39 @@ version, default sync mode and template variables. There is no separate
 
 `dataverse/solution.local.json` is optional. It holds environment-specific
 template variable overrides, connection IDs and secret/current environment
-variable values. It is gitignored; the committed
-`dataverse/solution.local.example.json` shows the shape. Without it, variables
-fall back to `solution.json`, connection references stay unbound until you bind
-them in Power Automate, and environment variable current values are left alone.
+variable values. Do not commit it; add `solution.local.json` and `.state/` to
+your own `.gitignore`.
+
+```json
+{
+  "variables": {
+    "SHAREPOINT_SITE_URL": "https://contoso-dev.sharepoint.com/sites/ops"
+  },
+  "connections": {
+    "new_sharedoffice365": "<connection-id>"
+  },
+  "environmentVariables": {
+    "new_ApiKey": "<secret>"
+  }
+}
+```
+
+Without it, variables fall back to `solution.json`, connection references stay
+unbound until you bind them in Power Automate, and environment variable current
+values are left alone.
+
+`Pull Solution` reports written, unchanged, skipped and unsupported counts. Choose
+**Show Output** to see exactly which forms, views, apps or other components were
+not pulled.
+
+`Dataverse: Validate Solution` performs an offline pass over all component files.
+It checks JSON shapes, table/column/choice/lookup resolution, security role specs,
+flow connection aliases and environment variable definitions without calling the
+organisation. Run it after editing for fast feedback before `Plan` or `Push`.
 
 ### Supported components
 
-- Tables, columns and lookups (one file per table under `dataverse/tables/`;
-  legacy `dataverse.schema.json` is still read as a fallback)
+- Tables, columns and lookups (one file per table under `dataverse/tables/`)
 - Security roles (`dataverse/roles/*.json`)
 - Power Automate cloud flows (`dataverse/flows/*.json`)
 - Connection references (`dataverse/connection-references.json`)
@@ -601,7 +635,7 @@ Dataverse message codes, file-column operations, and so on).
 
 ```json
 {
-  "prefix": "dv_ide",
+  "prefix": "new_",
   "uploadRoot": "dist",
   "files": ["**/*.js", "**/*.css", "**/*.html", "**/*.svg", "**/*.png"],
   "exclude": ["**/*.map"],
@@ -631,11 +665,11 @@ changes in Dataverse.
 | Symptom                                                                           | Cause and fix                                                                                                                                                                                                 |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `The dataverse extension currently requires a local workspace directory handle.`  | You are in a browser/OPFS workspace. Open a local folder.                                                                                                                                                     |
-| `Set "prefix" in dataverse/config.json before uploading.`                         | `prefix` is empty. Set a publisher prefix such as `dv_ide`.                                                                                                                                                   |
-| `"prefix" … must contain an underscore somewhere after its first two characters.` | Use the publisher prefix format (`dv_ide`), not a plain folder name.                                                                                                                                          |
+| `Set "prefix" in dataverse/web-resources.json before uploading.`                  | `prefix` is empty. Run Initialize/Pull, or set a prefix such as `new_`.                                                                                                                                       |
+| `"prefix" … must contain an underscore somewhere after its first two characters.` | Use the publisher prefix format (`new_`), not a plain folder name.                                                                                                                                            |
 | `No dataverse.schema.json found`                                                  | Run `Dataverse: Open dataverse.schema.json` to scaffold it, or set `dataverseIde.dataverse.schemaPath`.                                                                                                       |
 | `dataverse.schema.json is invalid`                                                | Open the file: the error lists the failing key path. Fix it and run the plan again.                                                                                                                           |
-| `… is not a valid Dataverse publisher prefix`                                     | Use the publisher's customization prefix (`new_`), not the web resource prefix from `dataverse/config.json`. Set `"publisher": { "prefix": "new" }` in `dataverse/solution.json` if they differ.              |
+| `… is not a valid Dataverse publisher prefix`                                     | Use the publisher's customization prefix (`new`), not the web resource prefix from `dataverse/web-resources.json`. Set `"publisher": { "prefix": "new" }` in `dataverse/solution.json`.                       |
 | `Dataverse schema has N conflict(s)`                                              | An existing table/column does not match the declared type. Delete it in Dataverse, or change the schema, then run the plan again.                                                                             |
 | `403` while planning or provisioning                                              | The signed-in user needs System Customizer or System Administrator in that environment.                                                                                                                       |
 | Provisioning created some components but reported failures                        | Some creates failed after earlier ones succeeded. Open the output channel, fix the reported item, and rerun; already-created items are skipped. For a failed publish, run `Dataverse: Publish Schema Tables`. |

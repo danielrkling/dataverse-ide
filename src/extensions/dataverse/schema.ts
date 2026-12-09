@@ -4,7 +4,7 @@ import * as v from "valibot";
  * dataverse.schema.json - the declarative, additive-only schema.
  *
  * Tables and columns are described with short names; the publisher prefix
- * (from dataverse.config.json or the optional "prefix" key here) is applied
+ * (from dataverse/web-resources.json or the optional "prefix" key here) is applied
  * when the names are sent to Dataverse. Nothing in this file can update or
  * delete an existing component: the provisioner only creates what is missing.
  */
@@ -196,14 +196,14 @@ function toSchemaName(prefix: string, shortName: string): string {
  * Normalize a publisher prefix to its customization form (`new` and `new_`
  * both become `new_`). The web resource prefix and the publisher prefix are
  * not always the same, so dataverse.schema.json may override the value from
- * dataverse.config.json.
+ * dataverse/web-resources.json.
  */
 export function normalizePrefix(value: string): string {
   const trimmed = value.trim();
 
   if (trimmed.length === 0) {
     throw new Error(
-      'Set "prefix" in dataverse.schema.json (or dataverse.config.json) to the Dataverse publisher prefix, for example "new_".',
+      'Set "prefix" in dataverse.schema.json (or dataverse/web-resources.json) to the Dataverse publisher prefix, for example "new_".',
     );
   }
 
@@ -506,7 +506,7 @@ function resolveTable(table: DataverseTableSpec, prefix: string): ResolvedTable 
 /**
  * Resolve short names to Dataverse logical/schema names and link lookups to
  * tables declared in the same file. `options.prefix` wins over the file's own
- * prefix; callers pass the value from dataverse.config.json.
+ * prefix; callers pass the value from dataverse/web-resources.json.
  */
 export function resolveDataverseSchema(
   document: DataverseSchemaDocument,

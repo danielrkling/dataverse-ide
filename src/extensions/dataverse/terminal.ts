@@ -29,7 +29,7 @@ Commands:
   dataverse watch              start watch upload
   dataverse stop               stop watch upload
   dataverse identity           refresh the signed-in user identity
-  dataverse config             open dataverse.config.json
+  dataverse config             open dataverse/web-resources.json
   dataverse schema             open dataverse.schema.json
   dataverse schema preview     show the schema plan
   dataverse schema provision   create missing tables and columns

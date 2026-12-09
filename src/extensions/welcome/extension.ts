@@ -110,7 +110,7 @@ const SECTIONS: WelcomeSection[] = [
       {
         title: "Configure & extend",
         description:
-          "Every feature is an IDE extension with its own enable/disable toggle and output channel. Config files such as dataverse.config.json and esbuild.config.json get JSON Schema validation in the editor.",
+          "Every feature is an IDE extension with its own enable/disable toggle and output channel. Config files such as dataverse/web-resources.json and esbuild.config.json get JSON Schema validation in the editor.",
         icon: "extensions",
         readme: "welcome",
         actions: [
@@ -150,6 +150,36 @@ const SECTIONS: WelcomeSection[] = [
     title: "Dataverse deployment",
     features: [
       {
+        title: "Solution source provisioning",
+        description:
+          "Pull a solution into small table, role and cloud-flow files, edit them with AI assistance, then validate, plan and push only what changed. Right-click tables, roles or flows to add a starter component file.",
+        icon: "cloud-download",
+        readme: "dataverse",
+        actions: [
+          {
+            label: "Pull Solution",
+            command: "dataverseIde.dataverse.pullSolution",
+            primary: true,
+          },
+          {
+            label: "Validate Solution",
+            command: "dataverseIde.dataverse.validateSolution",
+          },
+          {
+            label: "Plan Solution",
+            command: "dataverseIde.dataverse.planSolution",
+          },
+          {
+            label: "Push Solution",
+            command: "dataverseIde.dataverse.pushSolution",
+          },
+          {
+            label: "Select Solution…",
+            command: "dataverseIde.dataverse.selectSolution",
+          },
+        ],
+      },
+      {
         title: "Web resource uploads",
         description:
           "Push files straight to a Dataverse organisation as web resources, preview the plan, and publish when the upload completes. Watch mode keeps the org in sync while you edit.",
@@ -162,15 +192,32 @@ const SECTIONS: WelcomeSection[] = [
             primary: true,
           },
           {
-            label: "Open dataverse/config.json",
+            label: "Open dataverse/web-resources.json",
             command: "dataverseIde.dataverse.openConfig",
           },
         ],
       },
       {
-        title: "Table & column provisioning",
+        title: "Watch & publish",
         description:
-          "Declare tables and columns in dataverse.schema.json, preview a +/=/! plan, and create only what is missing. Existing metadata is never updated or deleted.",
+          "Start a debounced watch on the configured files. Uploads and publishing are driven entirely by dataverse/web-resources.json, which has inline JSON Schema validation.",
+        icon: "sync",
+        readme: "dataverse",
+        actions: [
+          {
+            label: "Start Watch",
+            command: "dataverseIde.dataverse.startWatch",
+          },
+          {
+            label: "Stop Watch",
+            command: "dataverseIde.dataverse.stopWatch",
+          },
+        ],
+      },
+      {
+        title: "Legacy schema provisioning",
+        description:
+          "Older create-only workflow for hand-written dataverse.schema.json files. New workspaces should use solution source provisioning instead.",
         icon: "database",
         readme: "dataverse",
         actions: [
@@ -182,49 +229,6 @@ const SECTIONS: WelcomeSection[] = [
           {
             label: "Open Legacy Schema",
             command: "dataverseIde.dataverse.openSchema",
-          },
-        ],
-      },
-      {
-        title: "Solution source provisioning",
-        description:
-          "Pull a solution into small table, role and cloud-flow files, edit them with AI assistance, then plan and push only what changed. One file per component keeps diffs reviewable.",
-        icon: "cloud-download",
-        readme: "dataverse",
-        actions: [
-          {
-            label: "Select Solution…",
-            command: "dataverseIde.dataverse.selectSolution",
-          },
-          {
-            label: "Pull Solution",
-            command: "dataverseIde.dataverse.pullSolution",
-            primary: true,
-          },
-          {
-            label: "Plan Solution",
-            command: "dataverseIde.dataverse.planSolution",
-          },
-          {
-            label: "Push Solution",
-            command: "dataverseIde.dataverse.pushSolution",
-          },
-        ],
-      },
-      {
-        title: "Watch & publish",
-        description:
-          "Start a debounced watch on the configured files. Uploads and publishing are driven entirely by dataverse.config.json, which has inline JSON Schema validation.",
-        icon: "sync",
-        readme: "dataverse",
-        actions: [
-          {
-            label: "Start Watch",
-            command: "dataverseIde.dataverse.startWatch",
-          },
-          {
-            label: "Stop Watch",
-            command: "dataverseIde.dataverse.stopWatch",
           },
         ],
       },

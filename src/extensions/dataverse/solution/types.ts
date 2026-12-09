@@ -3,7 +3,7 @@ import type { DataverseSyncMode } from "../schema.js";
 /*
  * Shared types for the per-component solution provisioning workflow.
  *
- * The files under `solution/` are intentionally small and AI-friendly:
+ * The files under `dataverse/` are intentionally small and AI-friendly:
  *   - one file per table, role and cloud flow
  *   - one file for environment variables
  *   - one file for connection references

@@ -157,11 +157,11 @@ export function registerConfigJsonSchemas(): { dispose(): void } {
 
 export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
   schemaEntry(
-    "dataverse/config.json",
-    ["dataverse/config.json", "dataverse.config.json"],
+    "dataverse/web-resources.json",
+    ["dataverse/web-resources.json", "dataverse.config.json"],
     jsonSchemaFor(DATAVERSE_CONFIG_SCHEMA),
     {
-      prefix: "Web resource name prefix (for example dv_/ide).",
+      prefix: "Web resource name prefix (for example new_).",
       solution: "Optional solution unique name to associate uploaded web resources with.",
       uploadRoot: "Workspace-relative root directory scanned for upload files.",
       files: "Workspace-relative glob patterns to upload.",
@@ -177,7 +177,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
     jsonSchemaFor(DATAVERSE_SCHEMA_SCHEMA),
     {
       prefix:
-        "Publisher prefix for these tables/columns (for example new_). Defaults to the prefix in dataverse/config.json.",
+        "Publisher prefix for these tables/columns (for example new_). Defaults to the prefix in dataverse/web-resources.json.",
       solution:
         "Solution unique name to add new metadata to. Defaults to the solution in dataverse/solution.json.",
       languageCode: "Locale ID used for labels. Defaults to 1033 (English).",
@@ -188,7 +188,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/solution.json",
-    ["dataverse/solution.json", "dataverse.solution.json"],
+    ["dataverse/solution.json"],
     jsonSchemaFor(DATAVERSE_SOLUTION_CONFIG_SCHEMA),
     {
       solution: "Solution unique name used by pull/plan/push.",
@@ -205,11 +205,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/solution.local.json",
-    [
-      "dataverse/solution.local.json",
-      "dataverse/solution.local.example.json",
-      "solution.local.json",
-    ],
+    ["dataverse/solution.local.json"],
     jsonSchemaFor(DATAVERSE_SOLUTION_LOCAL_SCHEMA),
     {
       variables: "Local template variable overrides for {{NAME}} placeholders.",
@@ -220,7 +216,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/tables/*.json",
-    ["**/dataverse/tables/*.json", "**/solution/tables/*.json"],
+    ["**/dataverse/tables/*.json"],
     jsonSchemaFor(DATAVERSE_TABLE_SCHEMA),
     {
       name: "Table short name (after the publisher prefix).",
@@ -233,7 +229,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/roles/*.json",
-    ["**/dataverse/roles/*.json", "**/solution/roles/*.json"],
+    ["**/dataverse/roles/*.json"],
     jsonSchemaFor(ROLE_SPEC_SCHEMA),
     {
       name: "Exact security role name.",
@@ -246,7 +242,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/flows/*.json",
-    ["**/dataverse/flows/*.json", "**/solution/flows/*.json"],
+    ["**/dataverse/flows/*.json"],
     jsonSchemaFor(FLOW_SPEC_SCHEMA),
     {
       name: "Exact cloud flow name.",
@@ -261,7 +257,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/environment-variables.json",
-    ["**/dataverse/environment-variables.json", "**/solution/environment-variables.json"],
+    ["**/dataverse/environment-variables.json"],
     jsonSchemaFor(ENVIRONMENT_VARIABLES_SCHEMA),
     {
       schemaName: "Environment variable schema name.",
@@ -275,7 +271,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
 
   schemaEntry(
     "dataverse/connection-references.json",
-    ["**/dataverse/connection-references.json", "**/solution/connection-references.json"],
+    ["**/dataverse/connection-references.json"],
     jsonSchemaFor(CONNECTION_REFERENCES_SCHEMA),
     {
       logicalName: "Solution-prefixed connection reference logical name.",

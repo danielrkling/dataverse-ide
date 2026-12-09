@@ -3,7 +3,6 @@ import * as v from "valibot";
 import type * as vscodeType from "vscode";
 
 import {
-  DATAVERSE_SCHEMA_SCHEMA,
   resolveDataverseSchema,
   type DataverseColumnSpec,
   type DataverseSchemaDocument,
@@ -158,7 +157,6 @@ export async function loadTableFiles(
   vscode: typeof vscodeType,
   folderUri: vscodeType.Uri,
   config: SolutionConfig,
-  rootUri: vscodeType.Uri = folderUri,
 ): Promise<LoadedTableFiles> {
   const tablesUri = vscode.Uri.joinPath(folderUri, "tables");
   const tables: DataverseTableSpec[] = [];
@@ -184,49 +182,20 @@ export async function loadTableFiles(
       json = JSON.parse(text);
     } catch (error) {
       throw new Error(
-        `solution/tables/${name} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+        `tables/${name} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
     const result = v.safeParse(TABLE_FILE_SCHEMA, json);
 
     if (!result.success) {
-      throw new Error(`solution/tables/${name} is invalid: ${formatIssues(result)}`);
+      throw new Error(`tables/${name} is invalid: ${formatIssues(result)}`);
     }
 
     const spec = result.output as DataverseTableSpec;
 
     tables.push(spec);
     sourceFiles.set(sourceKey(spec.name), `tables/${name}`);
-  }
-
-  if (tables.length === 0) {
-    /* Legacy single files are still supported. */
-    const candidates: [vscodeType.Uri, string][] = [
-      [vscode.Uri.joinPath(folderUri, "tables.json"), "tables.json"],
-      [vscode.Uri.joinPath(rootUri, "dataverse.schema.json"), "../dataverse.schema.json"],
-    ];
-
-    for (const [uri, candidate] of candidates) {
-      try {
-        const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
-        const json = JSON.parse(text) as unknown;
-        const result = v.safeParse(DATAVERSE_SCHEMA_SCHEMA, json);
-
-        if (!result.success) {
-          throw new Error(`Invalid table schema: ${formatIssues(result)}`);
-        }
-
-        for (const table of result.output.tables) {
-          tables.push(table);
-          sourceFiles.set(sourceKey(table.name), candidate);
-        }
-
-        break;
-      } catch {
-        // Try the next legacy location.
-      }
-    }
   }
 
   const document: DataverseSchemaDocument = {

@@ -5,7 +5,6 @@ import { prettyJson, sha256Hex } from "./pure.js";
 import type { SolutionManifest } from "./types.js";
 
 export const MANIFEST_DIRECTORY = ".state";
-export const LEGACY_MANIFEST_DIRECTORY = ".dataverse";
 export const MANIFEST_FILE_NAME = "manifest.json";
 
 export function manifestUri(vscode: typeof vscodeType, folderUri: vscodeType.Uri): vscodeType.Uri {
@@ -16,19 +15,15 @@ export async function readManifest(
   vscode: typeof vscodeType,
   folderUri: vscodeType.Uri,
 ): Promise<SolutionManifest | undefined> {
-  for (const directory of [MANIFEST_DIRECTORY, LEGACY_MANIFEST_DIRECTORY]) {
-    try {
-      const bytes = await vscode.workspace.fs.readFile(
-        vscode.Uri.joinPath(folderUri, directory, MANIFEST_FILE_NAME),
-      );
-      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as SolutionManifest;
+  try {
+    const bytes = await vscode.workspace.fs.readFile(manifestUri(vscode, folderUri));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as SolutionManifest;
 
-      if (parsed != null && typeof parsed === "object" && parsed.files != null) {
-        return parsed;
-      }
-    } catch {
-      // Try the next location.
+    if (parsed != null && typeof parsed === "object" && parsed.files != null) {
+      return parsed;
     }
+  } catch {
+    // Missing or invalid manifest is treated as a first pull.
   }
 
   return undefined;

@@ -2,7 +2,6 @@ import type * as vscodeType from "vscode";
 
 import {
   DATAVERSE_SOLUTION_DEFAULT_CONFIG,
-  LEGACY_SOLUTION_CONFIG_FILE_NAME,
   solutionConfigPath,
   solutionFolderUri,
 } from "./config.js";
@@ -17,9 +16,9 @@ edited by people and AI agents, then pushed component-by-component.
 
 ## Layout
 
-- \`config.json\` — web resource upload settings
+- \`web-resources.json\` — optional web resource upload settings (only needed
+  when uploading local files as web resources)
 - \`solution.json\` — solution name, publisher, defaults and variables
-- \`solution.local.example.json\` — optional local overrides (copy to \`solution.local.json\`)
 - \`tables/*.json\` — one file per table (columns, choices, lookups)
 - \`roles/*.json\` — one file per security role
 - \`flows/*.json\` — one file per Power Automate cloud flow
@@ -27,19 +26,40 @@ edited by people and AI agents, then pushed component-by-component.
 - \`connection-references.json\` — connector aliases used by flows
 - \`.state/manifest.json\` — generated pull state and inventory (do not edit)
 
+## Local overrides
+
 Environment-specific values, secrets and bound connection IDs can be supplied
-in an optional \`solution.local.json\` next to this file. It is intentionally
-not committed; see \`solution.local.example.json\`. The workflow works without
-it: variables fall back to \`solution.json\`, connection references stay unbound
-until you bind them in Power Automate, and environment variable current values
-are left unchanged.
+in an optional \`solution.local.json\` next to this file. Do not commit it; add
+\`solution.local.json\` and \`.state/\` to your own \`.gitignore\`.
+
+\`\`\`json
+{
+  "variables": {
+    "SHAREPOINT_SITE_URL": "https://contoso-dev.sharepoint.com/sites/ops"
+  },
+  "connections": {
+    "new_sharedoffice365": "<connection-id>"
+  },
+  "environmentVariables": {
+    "new_ApiKey": "<secret>"
+  }
+}
+\`\`\`
+
+The workflow works without it: variables fall back to \`solution.json\`,
+connection references stay unbound until you bind them in Power Automate, and
+environment variable current values are left unchanged.
 
 ## Commands
 
 - \`Dataverse: Pull Solution\` — read the configured solution into this folder
+- \`Dataverse: Validate Solution\` — validate all files locally (no org calls)
 - \`Dataverse: Plan Solution\` — show a read-only diff
+- \`Dataverse: Plan Solution Component\` — plan the selected file
 - \`Dataverse: Push Solution\` — apply all components
 - \`Dataverse: Push Solution Component\` — push the selected file
+- \`Dataverse: Add Table\` / \`Add Security Role\` / \`Add Cloud Flow\` — right-click
+  the matching folder to create a starter file
 - \`dataverse solution pull|plan|push\` — terminal equivalents
 
 ## Roles
@@ -181,27 +201,11 @@ export async function scaffoldSolution(
   config: SolutionConfig,
 ): Promise<void> {
   const configUri = solutionConfigPath(vscode, rootUri);
-  let configExists = true;
 
   try {
     await vscode.workspace.fs.stat(configUri);
   } catch {
-    configExists = false;
-  }
-
-  if (!configExists) {
-    const legacyConfig = vscode.Uri.joinPath(rootUri, LEGACY_SOLUTION_CONFIG_FILE_NAME);
-    let legacyExists = true;
-
-    try {
-      await vscode.workspace.fs.stat(legacyConfig);
-    } catch {
-      legacyExists = false;
-    }
-
-    if (!legacyExists) {
-      await vscode.workspace.fs.writeFile(configUri, new TextEncoder().encode(prettyJson(config)));
-    }
+    await vscode.workspace.fs.writeFile(configUri, new TextEncoder().encode(prettyJson(config)));
   }
 
   const folder = solutionFolderUri(vscode, rootUri, config);
@@ -231,40 +235,6 @@ export async function scaffoldSolution(
     } catch {
       await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(content));
     }
-  }
-
-  const exampleUri = vscode.Uri.joinPath(folder, "solution.local.example.json");
-
-  try {
-    await vscode.workspace.fs.stat(exampleUri);
-  } catch {
-    await vscode.workspace.fs.writeFile(
-      exampleUri,
-      new TextEncoder().encode(
-        prettyJson({
-          variables: {
-            SHAREPOINT_SITE_URL: "https://contoso.sharepoint.com/sites/ops",
-          },
-          connections: {
-            new_sharedoffice365: "<connection-id>",
-          },
-          environmentVariables: {
-            new_ApiKey: "<secret>",
-          },
-        }),
-      ),
-    );
-  }
-
-  const gitignoreUri = vscode.Uri.joinPath(folder, ".gitignore");
-
-  try {
-    await vscode.workspace.fs.stat(gitignoreUri);
-  } catch {
-    await vscode.workspace.fs.writeFile(
-      gitignoreUri,
-      new TextEncoder().encode("solution.local.json\n.state/\n"),
-    );
   }
 }
 

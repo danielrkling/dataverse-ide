@@ -10,8 +10,10 @@ import {
   workspaceRootSchema,
 } from "../shared/configSchema.js";
 
+import { readSolutionConfig } from "./solution/config.js";
+
 /*
- * dataverse/config.json - the source of truth for web resource upload
+ * dataverse/web-resources.json - the source of truth for web resource upload
  * settings, mirroring esbuild.config.json / html.config.json /
  * tailwind.config.json. When the file is absent, these defaults apply:
  *
@@ -30,7 +32,7 @@ import {
  * file: watchDebounceMs and configPath.
  */
 
-const CONFIG_FILE_NAME = "dataverse/config.json";
+const CONFIG_FILE_NAME = "dataverse/web-resources.json";
 export const LEGACY_CONFIG_FILE_NAME = "dataverse.config.json";
 
 export const CONFIG_PATH_OPTIONS: ConfigPathOptions = {
@@ -52,7 +54,7 @@ const optionalTrimmedStringSchema = v.optional(
   ),
 );
 
-/** Valibot schema for dataverse.config.json. */
+/** Valibot schema for dataverse/web-resources.json. */
 export const DATAVERSE_CONFIG_SCHEMA = v.object({
   prefix: withDefault(
     v.pipe(
@@ -80,11 +82,85 @@ export type DataverseConfig = v.InferOutput<typeof DATAVERSE_CONFIG_SCHEMA>;
 export const DATAVERSE_DEFAULT_CONFIG: DataverseConfig = v.parse(DATAVERSE_CONFIG_SCHEMA, {});
 
 /*
+ * Web-resource upload config with the organisation URL and target solution
+ * filled in. `dataverse/web-resources.json` is optional and only describes
+ * web resources, so readers of the upload config fall back to `solution.json`
+ * (which is the source of truth for the solution and organisation) before
+ * using the defaults. `solution.json` values win when set; the web resource
+ * file remains the fallback for workspaces that only upload web resources.
+ *
+ * Note: `prefix` is the web resource name prefix (for example `new_`). It is
+ * seeded from the publisher prefix when the file is created, but is not
+ * overridden on every read, so manual edits win.
+ */
+export async function readResolvedDataverseConfig(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+): Promise<{ text: string | null; config: DataverseConfig }> {
+  const base = await readDataverseConfig(vscode, rootUri);
+  const solution = (await readSolutionConfig(vscode, rootUri)).config;
+
+  return {
+    text: base.text,
+    config: {
+      ...base.config,
+      solution: solution.solution || base.config.solution,
+      apiBaseUrl: solution.apiBaseUrl ?? base.config.apiBaseUrl,
+    },
+  };
+}
+
+/*
  * Resolve the config file location against the dataverseIde.dataverse.configPath
- * setting (workspace-relative; default dataverse/config.json).
+ * setting (workspace-relative; default dataverse/web-resources.json).
  */
 export function configFilePath(vscode: typeof vscodeType, rootUri: vscodeType.Uri): vscodeType.Uri {
   return configFilePathFor(vscode, rootUri, CONFIG_PATH_OPTIONS);
+}
+
+/*
+ * Normalize a Dataverse publisher prefix (`new` or `new_`) into the prefix
+ * used in web resource names (`new_`). Returns undefined when the result would
+ * not satisfy the upload prefix rules.
+ */
+function webResourcePrefixFromPublisher(publisherPrefix?: string): string | undefined {
+  const trimmed = publisherPrefix?.trim().replace(/\/+$/, "");
+
+  if (trimmed == null || trimmed.length === 0) {
+    return undefined;
+  }
+
+  const prefix = trimmed.endsWith("_") ? trimmed : `${trimmed}_`;
+
+  return prefix.length >= 3 && prefix.indexOf("_") >= 2 ? prefix : undefined;
+}
+
+/*
+ * Create dataverse/web-resources.json when it is missing. Solution init and
+ * pull call this so a new workspace starts with a usable web resource prefix
+ * derived from the publisher prefix. An existing file (or a legacy root
+ * dataverse.config.json) is never overwritten.
+ */
+export async function ensureWebResourcesConfig(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+  publisherPrefix?: string,
+): Promise<void> {
+  try {
+    await vscode.workspace.fs.stat(configFilePath(vscode, rootUri));
+
+    return;
+  } catch {
+    // Create it below.
+  }
+
+  const existing = await readDataverseConfig(vscode, rootUri);
+  const prefix =
+    existing.config.prefix.length > 0
+      ? existing.config.prefix
+      : webResourcePrefixFromPublisher(publisherPrefix);
+
+  await updateDataverseConfig(vscode, rootUri, prefix == null ? {} : { prefix });
 }
 
 /*

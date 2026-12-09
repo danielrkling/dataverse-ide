@@ -93,7 +93,7 @@ export async function loadSolutionInputs(
   const config = (await readSolutionConfig(vscode, rootUri)).config;
   const local = await readSolutionLocalConfig(vscode, rootUri);
   const folderUri = solutionFolderUri(vscode, rootUri, config);
-  const tables = await loadTableFiles(vscode, folderUri, config, rootUri);
+  const tables = await loadTableFiles(vscode, folderUri, config);
   const roles: SolutionInputs["roles"] = [];
   const flows: SolutionInputs["flows"] = [];
 
@@ -147,6 +147,302 @@ export async function loadSolutionInputs(
     references,
     environmentVariables,
   };
+}
+
+export type SolutionValidationIssue = {
+  severity: "error" | "warning";
+  sourceFile?: string;
+  message: string;
+};
+
+export type SolutionValidationResult = {
+  config: SolutionConfig;
+  folder: string;
+  counts: {
+    tables: number;
+    columns: number;
+    roles: number;
+    flows: number;
+    environmentVariables: number;
+    connectionReferences: number;
+  };
+  issues: SolutionValidationIssue[];
+};
+
+async function readComponentFiles(
+  vscode: typeof vscodeType,
+  folderUri: vscodeType.Uri,
+  directory: string,
+): Promise<[string, string][]> {
+  let entries: Array<[string, vscodeType.FileType]> = [];
+
+  try {
+    entries = await vscode.workspace.fs.readDirectory(vscode.Uri.joinPath(folderUri, directory));
+  } catch {
+    return [];
+  }
+
+  const files: [string, string][] = [];
+
+  for (const [name, type] of entries) {
+    if ((type & vscode.FileType.File) === 0 || !name.toLowerCase().endsWith(".json")) {
+      continue;
+    }
+
+    const relativePath = `${directory}/${name}`;
+    const text = await readJsonFile(vscode, folderUri, relativePath);
+
+    if (text != null) {
+      files.push([relativePath, text]);
+    }
+  }
+
+  return files;
+}
+
+/*
+ * Validate every solution component file without calling Dataverse. This is
+ * the fast feedback loop before Plan/Push: it catches JSON/schema errors,
+ * broken lookup targets, flow connection aliases, missing solution settings
+ * and duplicate environment variable names.
+ */
+export async function validateSolutionInputs(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+): Promise<SolutionValidationResult> {
+  const { config } = await readSolutionConfig(vscode, rootUri);
+  const local = await readSolutionLocalConfig(vscode, rootUri);
+  const folderUri = solutionFolderUri(vscode, rootUri, config);
+  const issues: SolutionValidationIssue[] = [];
+  const add = (severity: "error" | "warning", message: string, sourceFile?: string): void => {
+    issues.push({ severity, message, sourceFile });
+  };
+
+  if (config.solution.trim().length === 0) {
+    add("error", 'Set "solution" in dataverse/solution.json.', "solution.json");
+  }
+
+  if ((config.publisher.prefix ?? "").trim().length === 0) {
+    add(
+      "warning",
+      'Set "publisher.prefix" in dataverse/solution.json before pushing new metadata.',
+      "solution.json",
+    );
+  }
+
+  try {
+    await vscode.workspace.fs.stat(folderUri);
+  } catch {
+    add(
+      "error",
+      `Solution folder "${config.folder}" does not exist. Run Initialize Solution or Pull Solution first.`,
+      "solution.json",
+    );
+  }
+
+  let tables: LoadedTableFiles | undefined;
+
+  try {
+    tables = await loadTableFiles(vscode, folderUri, config);
+  } catch (error) {
+    add("error", errorMessage(error), "tables");
+  }
+
+  const tableCount = tables?.document.tables.length ?? 0;
+
+  if (tables != null) {
+    if (tableCount === 0) {
+      add("warning", "No table files found in dataverse/tables/.", "tables");
+    } else {
+      const seenTables = new Map<string, string>();
+
+      for (const table of tables.document.tables) {
+        const key = table.name.toLowerCase();
+
+        if (seenTables.has(key)) {
+          add("error", `Table "${table.name}" is defined more than once.`, "tables");
+        } else {
+          seenTables.set(key, table.name);
+        }
+
+        const seenColumns = new Map<string, string>();
+
+        for (const column of table.columns) {
+          const columnKey = column.name.toLowerCase();
+
+          if (seenColumns.has(columnKey)) {
+            add(
+              "error",
+              `Column "${column.name}" is defined more than once in table "${table.name}".`,
+              "tables",
+            );
+          } else {
+            seenColumns.set(columnKey, column.name);
+          }
+        }
+      }
+
+      try {
+        resolveTableSchema(tables, config);
+      } catch (error) {
+        add("error", errorMessage(error), "tables");
+      }
+    }
+  }
+
+  const roleSpecs: { spec: RoleSpec; sourceFile: string }[] = [];
+
+  const seenRoles = new Map<string, string>();
+
+  for (const [sourceFile, text] of await readComponentFiles(vscode, folderUri, "roles")) {
+    try {
+      const spec = parseRoleSpec(text, sourceFile);
+      const key = spec.name.toLowerCase();
+
+      if (seenRoles.has(key)) {
+        add(
+          "warning",
+          `Security role "${spec.name}" is defined more than once; the last file wins.`,
+          sourceFile,
+        );
+      } else {
+        seenRoles.set(key, sourceFile);
+      }
+
+      roleSpecs.push({ spec, sourceFile });
+    } catch (error) {
+      add("error", errorMessage(error), sourceFile);
+    }
+  }
+
+  const flowSpecs: { spec: FlowSpec; sourceFile: string }[] = [];
+  const seenFlows = new Map<string, string>();
+
+  for (const [sourceFile, text] of await readComponentFiles(vscode, folderUri, "flows")) {
+    try {
+      const spec = parseFlowSpec(text, sourceFile);
+      const key = spec.name.toLowerCase();
+
+      if (seenFlows.has(key)) {
+        add(
+          "warning",
+          `Cloud flow "${spec.name}" is defined more than once; the last file wins.`,
+          sourceFile,
+        );
+      } else {
+        seenFlows.set(key, sourceFile);
+      }
+
+      flowSpecs.push({ spec, sourceFile });
+    } catch (error) {
+      add("error", errorMessage(error), sourceFile);
+    }
+  }
+
+  let references: Record<string, ConnectionReferenceSpec> = {};
+  const referencesText = await readJsonFile(vscode, folderUri, "connection-references.json");
+
+  if (referencesText != null) {
+    try {
+      references = parseConnectionReferences(referencesText, "connection-references.json");
+    } catch (error) {
+      add("error", errorMessage(error), "connection-references.json");
+    }
+  }
+
+  let environmentVariables: ReturnType<typeof parseEnvironmentVariables> = [];
+  const environmentText = await readJsonFile(vscode, folderUri, "environment-variables.json");
+
+  if (environmentText != null) {
+    try {
+      environmentVariables = parseEnvironmentVariables(
+        environmentText,
+        "environment-variables.json",
+      );
+    } catch (error) {
+      add("error", errorMessage(error), "environment-variables.json");
+    }
+  }
+
+  const variables = { ...config.variables, ...local.variables };
+
+  for (const flow of flowSpecs) {
+    try {
+      const spec = interpolate(flow.spec, variables) as FlowSpec;
+
+      resolveFlowReferences(spec, references);
+    } catch (error) {
+      add("error", errorMessage(error), flow.sourceFile);
+    }
+  }
+
+  const seenEnvironmentNames = new Map<string, string>();
+
+  for (const variable of environmentVariables) {
+    const key = variable.schemaName.toLowerCase();
+
+    if (seenEnvironmentNames.has(key)) {
+      add(
+        "warning",
+        `Environment variable "${variable.schemaName}" is defined more than once.`,
+        "environment-variables.json",
+      );
+    } else {
+      seenEnvironmentNames.set(key, variable.schemaName);
+    }
+  }
+
+  return {
+    config,
+    folder: config.folder,
+    counts: {
+      tables: tableCount,
+      columns:
+        tables?.document.tables.reduce((total, table) => total + table.columns.length, 0) ?? 0,
+      roles: roleSpecs.length,
+      flows: flowSpecs.length,
+      environmentVariables: environmentVariables.length,
+      connectionReferences: Object.keys(references).length,
+    },
+    issues,
+  };
+}
+
+export function formatSolutionValidation(result: SolutionValidationResult): string {
+  const errors = result.issues.filter((issue) => issue.severity === "error");
+  const warnings = result.issues.filter((issue) => issue.severity === "warning");
+  const lines: string[] = [];
+
+  lines.push("# Dataverse solution validation");
+  lines.push("");
+  lines.push(`- **Solution:** \`${result.config.solution || "(not set)"}\``);
+  lines.push(`- **Folder:** \`${result.folder}\``);
+  lines.push(
+    `- **Components:** ${result.counts.tables} table(s) · ${result.counts.columns} column(s) · ${result.counts.roles} role(s) · ${result.counts.flows} flow(s) · ${result.counts.environmentVariables} environment variable(s) · ${result.counts.connectionReferences} connection reference(s)`,
+  );
+  lines.push(
+    `- **Result:** ${errors.length === 0 ? "OK" : `${errors.length} error(s)`}${warnings.length > 0 ? ` · ${warnings.length} warning(s)` : ""}`,
+  );
+  lines.push("");
+
+  if (result.issues.length === 0) {
+    lines.push("_No local validation issues found._");
+
+    return lines.join("\n");
+  }
+
+  lines.push("```diff");
+
+  for (const issue of [...errors, ...warnings]) {
+    const symbol = issue.severity === "error" ? "!" : "~";
+    const file = issue.sourceFile == null ? "" : ` [${issue.sourceFile}]`;
+
+    lines.push(`${symbol} ${issue.message}${file}`);
+  }
+
+  lines.push("```");
+
+  return lines.join("\n");
 }
 
 function workspacePath(config: SolutionConfig, folderRelativePath: string): string {
