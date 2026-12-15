@@ -403,6 +403,11 @@ assert.ok(
   !result.outputs[0].text.includes("__sideEffect"),
   "sideEffects: false removes unused package imports",
 );
+assert.deepEqual(
+  result.warnings,
+  [],
+  "tree-shaken bare imports do not emit ignored-bare-import warnings",
+);
 
 await session.dispose();
 console.log("esbuildBuildSession.sanity: all assertions passed");

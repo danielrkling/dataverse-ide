@@ -77,28 +77,28 @@ The output keeps the entry's base name (`src/app.ts` → `dist/app.js`). Set `en
 `dataverseIde.esbuild.configPath` (workspace-relative). The file is validated by a JSON
 Schema, so the editor completes keys and shows descriptions inline.
 
-| Key                 | Default          | Notes                                                                                  |
-| ------------------- | ---------------- | -------------------------------------------------------------------------------------- |
-| `entryPoints`       | `["src/app.ts"]` | Strings or `{ in, out }` objects; all entries are built together in one pass.          |
-| `outdir`            | `"dist"`         | Workspace-relative output folder.                                                      |
-| `outfile`           | —                | Single output file; mutually exclusive with multiple entry points.                     |
-| `format`            | `"esm"`          | `esm`, `iife` or `cjs`.                                                                |
-| `platform`          | `"browser"`      | `browser`, `node` or `neutral`. Resolution and builtin handling follow this.           |
-| `target`            | `"esnext"`       | esbuild target (for example `es2020`).                                                 |
-| `bundle`            | `true`           | Follow imports and inline them.                                                        |
-| `splitting`         | `false`          | Code splitting; requires `format: "esm"`.                                              |
-| `minify`            | `false`          | Minify the output. Granular flags are supported too.                                   |
-| `sourcemap`         | `false`          | `true`, `"linked"`, `"inline"`, `"external"` or `"both"`.                              |
-| `external`          | `[]`             | Import specifiers to leave unresolved; supports `*` wildcards.                         |
-| `alias`             | `{}`             | Substitute one package or path for another.                                            |
-| `define`            | `{}`             | Compile-time replacements, for example `{ "process.env.NODE_ENV": "\"production\"" }`. |
-| `tsconfig`          | auto             | Uses workspace `tsconfig.json`/`jsconfig.json` (paths, baseUrl, JSX/decorators).       |
-| `conditions`        | platform default | Additional package.json export conditions.                                             |
-| `mainFields`        | platform default | package.json entry fields, in order.                                                   |
-| `resolveExtensions` | esbuild default  | Implicit extension order (`.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.json`).              |
-| `jsx`               | tsconfig/esbuild | `transform`, `preserve` or `automatic`.                                                |
-| `jsxImportSource`   | —                | For automatic JSX, for example `solid-js` or `react`.                                  |
-| `solid`             | `"off"`          | `v1` or `v2` compiles workspace JSX/TSX with the matching Solid Babel plugin.          |
+| Key                 | Default          | Notes                                                                                                       |
+| ------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `entryPoints`       | `["src/app.ts"]` | Strings, `{ in, out }` objects, or an `{ out: in }` object map; all entries are built together in one pass. |
+| `outdir`            | `"dist"`         | Workspace-relative output folder.                                                                           |
+| `outfile`           | —                | Single output file; mutually exclusive with multiple entry points.                                          |
+| `format`            | `"esm"`          | `esm`, `iife` or `cjs`.                                                                                     |
+| `platform`          | `"browser"`      | `browser`, `node` or `neutral`. Resolution and builtin handling follow this.                                |
+| `target`            | `"esnext"`       | esbuild target (for example `es2020`).                                                                      |
+| `bundle`            | `true`           | Follow imports and inline them.                                                                             |
+| `splitting`         | `false`          | Code splitting; requires `format: "esm"`.                                                                   |
+| `minify`            | `false`          | Minify the output. Granular flags are supported too.                                                        |
+| `sourcemap`         | `false`          | `true`, `"linked"`, `"inline"`, `"external"` or `"both"`.                                                   |
+| `external`          | `[]`             | Import specifiers to leave unresolved; supports `*` wildcards.                                              |
+| `alias`             | `{}`             | Substitute one package or path for another.                                                                 |
+| `define`            | `{}`             | Compile-time replacements, for example `{ "process.env.NODE_ENV": "\"production\"" }`.                      |
+| `tsconfig`          | auto             | Uses workspace `tsconfig.json`/`jsconfig.json` (paths, baseUrl, JSX/decorators).                            |
+| `conditions`        | platform default | Additional package.json export conditions.                                                                  |
+| `mainFields`        | platform default | package.json entry fields, in order.                                                                        |
+| `resolveExtensions` | esbuild default  | Implicit extension order (`.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.json`).                                   |
+| `jsx`               | tsconfig/esbuild | `transform`, `preserve` or `automatic`.                                                                     |
+| `jsxImportSource`   | —                | For automatic JSX, for example `solid-js` or `react`.                                                       |
+| `solid`             | `"off"`          | `v1` or `v2` compiles workspace JSX/TSX with the matching Solid Babel plugin.                               |
 
 Most remaining esbuild build options are supported (`outbase`, `entryNames`, `chunkNames`,
 `assetNames`, `publicPath`, `outExtension`, `allowOverwrite`, `charset`, `treeShaking`,

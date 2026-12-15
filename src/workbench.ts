@@ -274,6 +274,33 @@ function registerWebviewAssets(): void {
   });
 }
 
+/*
+ * A webview service worker from an earlier app shell may still be registered
+ * under /webview/. It owns a narrower scope than the app worker, so it would
+ * keep serving webview navigations without the isolation headers and query
+ * stripping from the current build. Webviews register a fresh worker when
+ * they open; drop stale registrations before the workbench starts.
+ */
+async function resetWebviewServiceWorkers(): Promise<void> {
+  if (!("serviceWorker" in navigator)) {
+    return;
+  }
+
+  const webviewScope = new URL("webview/", new URL("./", document.baseURI)).href;
+
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations();
+
+    await Promise.all(
+      registrations
+        .filter((registration) => registration.scope === webviewScope)
+        .map((registration) => registration.unregister()),
+    );
+  } catch (error) {
+    console.warn("[Dataverse IDE] Could not reset stale webview service workers.", error);
+  }
+}
+
 export async function startWorkbench(container: HTMLElement): Promise<void> {
   applyProductIcon();
 
@@ -426,6 +453,7 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
   };
 
   registerWebviewAssets();
+  await resetWebviewServiceWorkers();
 
   await initialize(
     {

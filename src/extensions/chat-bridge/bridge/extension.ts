@@ -74,7 +74,7 @@ function readConfiguration(
       ? exclude.filter((entry): entry is string => typeof entry === "string")
       : [],
     workspaceHandle,
-    openResponseInEditor: config.get<boolean>(SETTING_OPEN_RESPONSE, true),
+    openResponseInEditor: config.get<boolean>(SETTING_OPEN_RESPONSE, false),
   };
 }
 
@@ -173,11 +173,12 @@ export const MANIFEST = {
       },
       [`${CONFIG_SECTION}.${SETTING_OPEN_RESPONSE}`]: {
         type: "boolean",
-        default: true,
+        default: false,
         scope: "window",
         markdownDescription:
-          "Open the context response in an untitled editor as well as copying it to the " +
-          "clipboard. Turn this off for a pure copy-to-clipboard workflow.",
+          "Open the context response in an untitled editor in addition to copying it to the " +
+          "clipboard. Off by default so answering a context request only updates the clipboard; " +
+          "turn it on when you also want an editor tab with the response.",
       },
     },
   },
@@ -320,11 +321,12 @@ export default {
       try {
         await vscode.env.clipboard.writeText(result.content);
       } catch (error) {
-        void vscode.window.showWarningMessage(
-          `Chat Bridge: response opened in an editor, but the clipboard write failed (${
-            error instanceof Error ? error.message : String(error)
-          }). Copy it manually.`,
-        );
+        const detail = error instanceof Error ? error.message : String(error);
+        const location = configuration.openResponseInEditor
+          ? "response opened in an editor, but the clipboard write failed"
+          : "could not write the context response to the clipboard";
+
+        void vscode.window.showWarningMessage(`Chat Bridge: ${location} (${detail}).`);
 
         return;
       }
@@ -494,30 +496,40 @@ export default {
 
     async function chooseFormat(): Promise<void> {
       const current = readPatchFormat();
-      const picked = await vscode.window.showQuickPick(
-        PATCH_REPLY_FORMATS.map((format) => ({
-          label: format.label,
-          description:
-            format.id === current ? `${format.description} (current)` : format.description,
-          id: format.id,
-        })),
-        {
-          title: "Chat Bridge: reply format",
-          placeHolder: "Choose the patch format; context requests are always included.",
-        },
-      );
+      type FormatPick = vscodeType.QuickPickItem & { id?: PatchReplyFormat };
+      const formatItem = (format: (typeof PATCH_REPLY_FORMATS)[number]): FormatPick => ({
+        label: format.label,
+        description: format.id === current ? `${format.description} (current)` : format.description,
+        id: format.id,
+      });
+      const separator = (label: string): FormatPick => ({
+        label,
+        kind: vscode.QuickPickItemKind.Separator,
+      });
+      const items: FormatPick[] = [
+        separator("Recommended"),
+        ...PATCH_REPLY_FORMATS.filter((format) => format.group === "recommended").map(formatItem),
+        separator("Advanced"),
+        ...PATCH_REPLY_FORMATS.filter((format) => format.group === "advanced").map(formatItem),
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        title: "Chat Bridge: reply format",
+        placeHolder: "Choose the patch format; context requests are always included.",
+      });
 
-      if (picked == null) {
+      if (picked?.id == null) {
         return;
       }
+
+      const formatId = picked.id;
 
       try {
         await vscode.workspace
           .getConfiguration(PATCH_CONFIG_SECTION, workspaceRootUri)
-          .update(SETTING_PATCH_FORMAT, picked.id, vscode.ConfigurationTarget.Workspace);
+          .update(SETTING_PATCH_FORMAT, formatId, vscode.ConfigurationTarget.Workspace);
         replyFormatOverride = undefined;
       } catch (error) {
-        replyFormatOverride = picked.id;
+        replyFormatOverride = formatId;
         outputChannel.appendLine(
           `[bridge] could not save reply format: ${
             error instanceof Error ? error.message : String(error)
@@ -525,7 +537,7 @@ export default {
         );
       }
 
-      await copyInstructionsFor(picked.id);
+      await copyInstructionsFor(formatId);
     }
 
     const disposables: vscodeType.Disposable[] = [

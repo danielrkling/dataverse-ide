@@ -63,7 +63,17 @@ function patchWebviewServiceWorker(source: string): string {
 	const navigationUrl = new URL(event.request.url);
 
 	if (event.request.mode === 'navigate' && navigationUrl.origin === sw.location.origin) {
-		event.respondWith(fetch(event.request).then((response) => {
+		/*
+		 * Dataverse HTML web resources reject query-string parameters outside
+		 * its whitelist (and may redirect them to authentication). The shell
+		 * and inner frame read their parameters from the frame's own
+		 * location.search, so request the static HTML without the query.
+		 */
+		const fetchUrl = new URL(navigationUrl);
+		fetchUrl.search = '';
+		fetchUrl.hash = '';
+
+		event.respondWith(fetch(fetchUrl.href, { cache: 'no-store' }).then((response) => {
 			const headers = new Headers(response.headers);
 
 			headers.set('Cross-Origin-Opener-Policy', 'same-origin');
@@ -116,6 +126,25 @@ function patchWebviewShell(source: string): string {
   patched = patched.replace(
     registrationMarker,
     "navigator.serviceWorker.register(swPath, { type: 'module', scope: new URL('./', location.href).pathname })",
+  );
+
+  /*
+   * Webviews without the service worker (extension details/README, release
+   * notes, MCP apps) don't need the extra fake.html query string. Loading the
+   * query-free URL avoids Dataverse's HTML web-resource query validation and
+   * keeps the inner frame independent of any per-webview routing.
+   */
+  const innerFrameSrcMarker = "newFrame.src = `${fakeHtmlUri}?${fakeUrlParams.toString()}`;";
+
+  if (!patched.includes(innerFrameSrcMarker)) {
+    throw new Error(
+      "monaco-vscode-api webview index.html changed; update the inner-frame URL patch in vite.config.ts.",
+    );
+  }
+
+  patched = patched.replace(
+    innerFrameSrcMarker,
+    "newFrame.src = disableServiceWorker ? fakeHtmlUri : `${fakeHtmlUri}?${fakeUrlParams.toString()}`;",
   );
 
   const inlineScript = patched.match(/<script async type="module">([\s\S]*?)<\/script>/);

@@ -73,6 +73,8 @@ const PATCH_MARKERS = [
   /^\s*#{1,6}\s+(?:file|path)\s*:/im,
   /^\s*<{5,9}\s*(?:SEARCH|OLD|BEFORE|CURRENT)\b/im,
   /^\s*diff --git\s+/im,
+  /^\s*@@\s*-\s*\d/m,
+  /^\s*(?:```|~~~)\s*diff\b/im,
   /^\s*---\s+\S/m,
   /^\s*\+\+\+\s+\S/m,
   /^\s*\*\*\*\s+(?:Begin Patch|Add File|Update File|Delete File)\b/im,

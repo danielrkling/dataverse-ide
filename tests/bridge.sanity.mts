@@ -165,6 +165,8 @@ b
 
   assert.ok(instructions.includes("````markdown"));
   assert.ok(instructions.includes("### File: path/to/file.ts"));
+  assert.ok(instructions.includes("\n@@\n-old line\n+new line"));
+  assert.ok(instructions.includes("### Delete File: path/to/obsolete-file.ts"));
   assert.ok(instructions.includes("=== READ ==="));
   assert.ok(instructions.includes("=== END READ ==="));
   assert.ok(instructions.includes("node_modules/@scope/pkg/README.md"));

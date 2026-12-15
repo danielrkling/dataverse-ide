@@ -80,15 +80,33 @@ const outputTextSchema = v.object({
 
 const entryPointSchema = v.union([
   workspacePathSchema,
-  v.object({
+  v.strictObject({
     in: workspacePathSchema,
     out: optionalStringSchema,
   }),
 ]);
 
+/*
+ * The esbuild JS API also accepts an object mapping output paths to input
+ * paths, e.g. `{ "app": "src/app.ts" }`. Convert that shorthand into the same
+ * `{ in, out }` entry list used internally. The strict object above wins for
+ * the `{ in, out }` single-entry form; other objects are parsed as maps.
+ */
+const entryPointRecordSchema = v.pipe(
+  v.record(v.string(), workspacePathSchema),
+  v.transform((record) =>
+    Object.entries(record)
+      .map(([out, input]) => ({ in: input, out: out.trim() }))
+      .filter((entry) => entry.out.length > 0),
+  ),
+  v.check((entries) => entries.length > 0, "Expected at least one entry point."),
+);
+
 const entryPointListSchema = v.pipe(
-  v.union([entryPointSchema, v.array(entryPointSchema)]),
-  v.transform((value) => (Array.isArray(value) ? value : [value])),
+  v.union([entryPointSchema, v.array(entryPointSchema), entryPointRecordSchema]),
+  v.transform((value): (string | { in: string; out?: string })[] =>
+    Array.isArray(value) ? value : [value],
+  ),
   v.check((items) => items.length > 0, "Expected at least one entry point."),
 );
 

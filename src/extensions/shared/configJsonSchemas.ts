@@ -287,7 +287,7 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
     jsonSchemaFor(ESBUILD_CONFIG_SCHEMA),
     {
       entryPoints:
-        "Entry files: strings or esbuild { in, out } objects. All entries are built together.",
+        "Entry files: strings, { in, out } objects, arrays of those, or an { out: in } map. All entries are built together.",
       outdir: "Workspace-relative output directory (esbuild outdir).",
       outfile: "Single output file (esbuild outfile). Cannot be combined with multiple entries.",
       outbase: "Base directory for output paths (esbuild outbase).",

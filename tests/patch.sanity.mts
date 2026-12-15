@@ -18,6 +18,7 @@ import {
   buildPatchPrompt,
   DEFAULT_REPLY_FORMAT,
   normalizeReplyFormat,
+  PATCH_REPLY_FORMATS,
 } from "../src/extensions/chat-bridge/patch/prompt.ts";
 
 const options = {
@@ -173,7 +174,8 @@ BETA
   }
 }
 
-// A truncated diff reports the missing counts instead of a cryptic parser error.
+// A hunk whose @@ counts disagree with its body is adjusted instead of
+// rejected, so slightly inconsistent chat diffs still apply.
 {
   const parsed = parsePatchDocument(`\`\`\`diff
 --- a/src/app.ts
@@ -184,12 +186,20 @@ BETA
 +B
 \`\`\``);
 
-  assert.equal(parsed.edits.length, 0);
-  assert.ok(parsed.warnings.some((warning) => warning.message.includes("ended early")));
+  assert.equal(parsed.edits.length, 1);
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("Adjusted the hunk")));
+
+  const applied = applyEditsToText("a\nb\nc\n", parsed.edits, options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    assert.equal(applied.text, "a\nB\nc\n");
+  }
 }
 
-// A truncated hunk followed by another file is not allowed to swallow the
-// next file's ---/+++ header as diff content.
+// An over-counted hunk followed by another file does not swallow the next
+// file's ---/+++ header as diff content.
 {
   const parsed = parsePatchDocument(`\`\`\`diff
 --- a/src/one.ts
@@ -206,10 +216,90 @@ BETA
 +Y
 \`\`\``);
 
-  assert.equal(parsed.edits.length, 0);
-  assert.ok(
-    parsed.warnings.some((warning) => warning.message.includes("before the next file/hunk")),
+  assert.equal(parsed.edits.length, 2);
+  assert.deepEqual(
+    parsed.edits.map((edit) => edit.path),
+    ["src/one.ts", "src/two.ts"],
   );
+  assert.ok(parsed.warnings.some((warning) => warning.message.includes("Adjusted the hunk")));
+}
+
+// Wrong @@ start line numbers are tolerated: the hunk is located by its
+// content rather than trusting the header.
+{
+  const { edit } = firstEdit(`\`\`\`diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -90,3 +90,3 @@
+ alpha
+-beta
++BETA
+ gamma
+\`\`\``);
+
+  const applied = applyEditsToText("alpha\nbeta\ngamma\n", [edit], options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    assert.equal(applied.text, "alpha\nBETA\ngamma\n");
+    assert.ok(applied.warnings.some((warning) => warning.includes("line numbers")));
+  }
+}
+
+// Multiple hunks with out-of-order / inconsistent line numbers are matched by
+// content and applied in file order, not wherever the later @@ claim they go.
+{
+  const source = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
+  const { edit } = firstEdit(`\`\`\`diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -17,3 +17,3 @@
+ line 16
+-line 17
++LINE 17
+ line 18
+@@ -2,3 +2,3 @@
+ line 1
+-line 2
++LINE 2
+ line 3
+\`\`\``);
+
+  const applied = applyEditsToText(source, [edit], options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    const lines = applied.text.split("\n");
+
+    assert.equal(lines[1], "LINE 2");
+    assert.equal(lines[16], "LINE 17");
+    assert.equal(lines.length, 21);
+  }
+}
+
+// Bare @@ hunk headers (without numeric ranges) are accepted under a file
+// heading.
+{
+  const { edit } = firstEdit(`### File: src/app.ts
+\`\`\`diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@
+-a
++A
+\`\`\``);
+
+  assert.equal(edit.kind, "unifiedDiff");
+
+  const applied = applyEditsToText("a\nb\n", [edit], options);
+
+  assert.equal(applied.ok, true);
+
+  if (applied.ok) {
+    assert.equal(applied.text, "A\nb\n");
+  }
 }
 
 // Multiple files can share one diff block without `diff --git` headers.
@@ -888,17 +978,30 @@ b
   assert.ok(buildPatchPrompt("full").includes("complete replacement"));
   assert.ok(buildPatchPrompt("wrapped").includes("````markdown"));
   assert.ok(buildPatchPrompt("wrapped").includes("```diff"));
+  assert.ok(buildPatchPrompt("wrapped").includes("\n@@\n-old line\n+new line"));
+  assert.ok(buildPatchPrompt("wrapped").includes("### Delete File: path/to/obsolete-file.ts"));
+  assert.ok(buildPatchPrompt("diff").includes("bare @@ hunk"));
   assert.ok(buildPatchPrompt("wrapped").includes("three-backtick fences"));
   assert.ok(buildPatchPrompt("wrapped").includes("more than a few changes"));
   assert.ok(buildPatchPrompt("nofence").includes("=== FILE:"));
   assert.ok(buildPatchPrompt("nofence").includes("=== END FILE ==="));
   assert.ok(buildPatchPrompt("diff").includes("unified diff"));
   assert.ok(buildPatchPrompt("search").includes("<<<<<<< SEARCH"));
-  assert.ok(buildPatchPrompt("compact").includes("complete replacement files only"));
+  assert.equal(normalizeReplyFormat("compact"), "wrapped");
   assert.equal(DEFAULT_REPLY_FORMAT, "wrapped");
   assert.equal(normalizeReplyFormat("nope"), "wrapped");
   assert.equal(normalizeReplyFormat("diff"), "diff");
   assert.equal(normalizeReplyFormat("wrapped"), "wrapped");
+  assert.deepEqual(
+    PATCH_REPLY_FORMATS.filter((format) => format.group === "recommended").map(
+      (format) => format.id,
+    ),
+    ["wrapped", "full"],
+  );
+  assert.deepEqual(
+    PATCH_REPLY_FORMATS.filter((format) => format.group === "advanced").map((format) => format.id),
+    ["nofence", "diff", "search"],
+  );
 }
 
 console.log("patch sanity checks passed.");

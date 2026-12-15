@@ -106,7 +106,7 @@ const NO_FENCE_START = /^\s*={3,}\s*FILE\s*:\s*(.+?)\s*={3,}\s*$/i;
 const NO_FENCE_END = /^\s*={3,}\s*END\s+FILE\s*={3,}\s*$/i;
 const DELETE_FILE_MARKER = /^\s*#{0,6}\s*(?:\*\*|__)?Delete\s+File(?:\*\*|__)?\s*:\s*(.+?)\s*$/i;
 const DIFF_HEADER = /^\s*diff --git\s+/;
-const HUNK_HEADER = /^@@\s+-\d/;
+const HUNK_HEADER = /^@@(?:\s|$)/;
 
 function normalizeNewlines(text: string): string {
   return text.replace(/\r\n?/g, "\n");
@@ -951,7 +951,7 @@ function parseCodexBlock(
 function isDiffLine(line: string): boolean {
   return (
     DIFF_HEADER.test(line) ||
-    /^(?:index |--- |\+\+\+ |@@ |new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to |Binary files |GIT binary patch|\\ No newline)/.test(
+    /^(?:index |--- |\+\+\+ |@@(?:\s|$)|new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to |Binary files |GIT binary patch|\\ No newline)/.test(
       line,
     ) ||
     /^[ +\-]/.test(line)
@@ -968,7 +968,7 @@ function isDiffStart(lines: string[], index: number, fallbackPath: string | unde
   if (
     /^\s*---\s+\S/.test(line) &&
     /^\s*\+\+\+\s+\S/.test(lines[index + 1] ?? "") &&
-    lines.slice(index + 2, index + 8).some((candidate) => /^@@\s/.test(candidate))
+    lines.slice(index + 2, index + 8).some((candidate) => HUNK_HEADER.test(candidate))
   ) {
     return true;
   }
@@ -991,7 +991,7 @@ function collectDiffLines(lines: string[], startIndex: number): { raw: string; n
       break;
     }
 
-    if (/^@@\s/.test(line)) {
+    if (HUNK_HEADER.test(line)) {
       sawHunk = true;
     }
 
@@ -1028,25 +1028,115 @@ function collectDiffLines(lines: string[], startIndex: number): { raw: string; n
 type DiffNormalization = {
   text: string;
   error?: string;
+  warnings: string[];
 };
+
+type FlexibleHunkHeader = {
+  oldStart?: number;
+  newStart?: number;
+  declaredOld?: number;
+  declaredNew?: number;
+  suffix: string;
+  raw: string;
+};
+
+const NUMERIC_HUNK_HEADER =
+  /^@@\s*-\s*(\d+)(?:\s*,\s*(\d+))?\s+\+\s*(\d+)(?:\s*,\s*(\d+))?\s*(.*)$/;
+const BARE_HUNK_HEADER = /^@@(?:\s*(.*))?$/;
+
+function parseFlexibleHunkHeader(line: string): FlexibleHunkHeader | undefined {
+  const numeric = NUMERIC_HUNK_HEADER.exec(line);
+
+  if (numeric != null) {
+    let remainder = (numeric[5] ?? "").trim();
+
+    if (remainder.startsWith("@@")) {
+      remainder = remainder.slice(2).trim();
+    }
+
+    return {
+      oldStart: Number(numeric[1]),
+      newStart: Number(numeric[3]),
+      declaredOld: numeric[2] == null ? 1 : Number(numeric[2]),
+      declaredNew: numeric[4] == null ? 1 : Number(numeric[4]),
+      suffix: remainder,
+      raw: line,
+    };
+  }
+
+  const bare = BARE_HUNK_HEADER.exec(line);
+
+  if (bare == null) {
+    return undefined;
+  }
+
+  let suffix = (bare[1] ?? "").trim();
+
+  if (suffix.startsWith("@@")) {
+    suffix = suffix.slice(2).trim();
+  }
+
+  return { suffix, raw: line };
+}
+
+function isFileHeaderPair(lines: string[], index: number): boolean {
+  const oldMatch = /^---\s+(.+?)\s*$/.exec(lines[index] ?? "");
+  const newMatch = /^\+\+\+\s+(.+?)\s*$/.exec(lines[index + 1] ?? "");
+
+  if (oldMatch == null || newMatch == null) {
+    return false;
+  }
+
+  const clean = (value: string): string =>
+    value
+      .replace(/\t.*$/, "")
+      .trim()
+      .replace(/^["']|["']$/g, "");
+
+  const oldPath = clean(oldMatch[1]);
+  const newPath = clean(newMatch[1]);
+
+  if (oldPath === "/dev/null" || newPath === "/dev/null") {
+    return true;
+  }
+
+  return (
+    looksLikeFilePath(oldPath.replace(/^[ab]\//, "")) &&
+    looksLikeFilePath(newPath.replace(/^[ab]\//, ""))
+  );
+}
+
+function isDiffBodyLine(line: string | undefined): boolean {
+  if (line == null) {
+    return false;
+  }
+
+  return (
+    line.startsWith(" ") || line.startsWith("+") || line.startsWith("-") || line.startsWith("\\")
+  );
+}
 
 /*
  * Normalize a unified diff before handing it to the `diff` package.
  *
- * Chat clients frequently strip the single leading space from blank context
- * lines, leaving a genuinely empty line. Unified diff requires `" "` there, so
- * the parser otherwise stops at the first blank line inside a hunk and reports
- * a cryptic count error. Walk the @@ counts ourselves, restore blank context
- * lines, and turn a truncated or miscounted hunk into an actionable message.
+ * Chat models often get unified diff line numbers or @@ counts slightly wrong,
+ * and chat clients strip the single leading space from blank context lines.
+ * Instead of rejecting the whole diff for a cosmetic header mismatch, walk the
+ * hunk body itself, restore blank context lines, and rewrite each @@ header to
+ * match the actual lines. The content is still the source of truth; a diff
+ * whose content is wrong will fail later with an actionable report.
  */
 function normalizeUnifiedDiff(raw: string): DiffNormalization {
   const lines = raw.split("\n");
   const output: string[] = [];
+  const warnings: string[] = [];
+  let previousOldEnd = 1;
+  let previousNewEnd = 1;
   let index = 0;
 
   while (index < lines.length) {
     const line = lines[index];
-    const header = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+    const header = parseFlexibleHunkHeader(line);
 
     if (header == null) {
       output.push(line);
@@ -1054,133 +1144,108 @@ function normalizeUnifiedDiff(raw: string): DiffNormalization {
       continue;
     }
 
-    output.push(line);
     const headerLine = index + 1;
-    const oldTotal = header[2] == null ? 1 : Number(header[2]);
-    const newTotal = header[4] == null ? 1 : Number(header[4]);
-    let oldRemaining = oldTotal;
-    let newRemaining = newTotal;
+    const oldStart = header.oldStart ?? previousOldEnd;
+    const newStart = header.newStart ?? previousNewEnd;
+    const body: string[] = [];
     index += 1;
 
-    while (index < lines.length && (oldRemaining > 0 || newRemaining > 0)) {
-      const body = lines[index];
+    while (index < lines.length) {
+      const bodyLine = lines[index];
 
-      /*
-       * A new file header or hunk before the current @@ counts are satisfied
-       * means the previous hunk was truncated or its counts were wrong. Do
-       * not consume the next file's `---`/`+++` lines as patch content.
-       */
       if (
-        /^diff --git\s+/.test(body) ||
-        /^@@\s+-\d/.test(body) ||
-        (/^---\s+\S/.test(body) && /^\+\+\+\s+\S/.test(lines[index + 1] ?? ""))
+        parseFlexibleHunkHeader(bodyLine) != null ||
+        DIFF_HEADER.test(bodyLine) ||
+        isFileHeaderPair(lines, index) ||
+        /^\s*`{3,}|^\s*~{3,}/.test(bodyLine)
       ) {
-        return {
-          text: output.join("\n"),
-          error:
-            `The hunk at line ${headerLine} ended early: expected ${oldRemaining} more old ` +
-            `line(s) and ${newRemaining} more new line(s) before the next file/hunk. ` +
-            "The reply is probably truncated, or the @@ counts are wrong.",
-        };
+        break;
       }
 
-      if (body.startsWith("\\")) {
-        output.push(body);
+      if (bodyLine.startsWith("\\")) {
+        body.push(bodyLine);
         index += 1;
         continue;
       }
 
-      if (body.startsWith(" ")) {
-        if (oldRemaining <= 0 || newRemaining <= 0) {
-          return {
-            text: output.join("\n"),
-            error:
-              `The hunk at line ${headerLine} has more context lines than its ` +
-              `@@ header declares (expected ${oldTotal} old / ${newTotal} new lines). ` +
-              "The @@ counts are probably wrong.",
-          };
-        }
-
-        output.push(body);
-        oldRemaining -= 1;
-        newRemaining -= 1;
+      if (bodyLine.startsWith(" ") || bodyLine.startsWith("+") || bodyLine.startsWith("-")) {
+        body.push(bodyLine);
         index += 1;
         continue;
       }
 
-      if (body.startsWith("-")) {
-        if (oldRemaining <= 0) {
-          return {
-            text: output.join("\n"),
-            error:
-              `The hunk at line ${headerLine} has more removed lines than its @@ header ` +
-              `declares (expected ${oldTotal} old lines). The @@ counts are probably wrong.`,
-          };
-        }
-
-        output.push(body);
-        oldRemaining -= 1;
-        index += 1;
-        continue;
-      }
-
-      if (body.startsWith("+")) {
-        if (newRemaining <= 0) {
-          return {
-            text: output.join("\n"),
-            error:
-              `The hunk at line ${headerLine} has more added lines than its @@ header ` +
-              `declares (expected ${newTotal} new lines). The @@ counts are probably wrong.`,
-          };
-        }
-
-        output.push(body);
-        newRemaining -= 1;
-        index += 1;
-        continue;
-      }
-
-      if (body === "") {
+      if (bodyLine === "") {
         /*
          * A blank line inside a hunk is almost always a context line whose
-         * single-space prefix was stripped by the chat client.
+         * single-space prefix was stripped by the chat client. Only treat it
+         * as context when another hunk line follows; otherwise it is spacing
+         * between hunks or before prose.
          */
-        output.push(" ");
-        oldRemaining -= 1;
-        newRemaining -= 1;
-        index += 1;
+        let next = index + 1;
+
+        while (next < lines.length && lines[next] === "") {
+          next += 1;
+        }
+
+        const nextLine = lines[next];
+
+        if (
+          isDiffBodyLine(nextLine) &&
+          !isFileHeaderPair(lines, next) &&
+          parseFlexibleHunkHeader(nextLine!) == null
+        ) {
+          body.push(" ");
+          index += 1;
+          continue;
+        }
+      }
+
+      break;
+    }
+
+    let oldCount = 0;
+    let newCount = 0;
+
+    for (const bodyLine of body) {
+      if (bodyLine.startsWith("\\")) {
         continue;
       }
 
-      return {
-        text: output.join("\n"),
-        error:
-          `The hunk at line ${headerLine} still needed ${oldRemaining} old / ` +
-          `${newRemaining} new line(s), but the next line is not part of a diff ` +
-          `("${body.slice(0, 60)}"). The reply is probably truncated, or the @@ counts are wrong.`,
-      };
+      if (bodyLine.startsWith(" ")) {
+        oldCount += 1;
+        newCount += 1;
+      } else if (bodyLine.startsWith("-")) {
+        oldCount += 1;
+      } else if (bodyLine.startsWith("+")) {
+        newCount += 1;
+      }
     }
 
-    /*
-     * `\ No newline at end of file` markers belong to the hunk even though
-     * they do not count toward the @@ totals.
-     */
-    while (index < lines.length && lines[index].startsWith("\\")) {
-      output.push(lines[index]);
-      index += 1;
+    if (header.oldStart == null || header.newStart == null) {
+      warnings.push(
+        `Assigned line numbers to a hunk at diff line ${headerLine} without @@ line numbers.`,
+      );
+    } else if (
+      header.declaredOld != null &&
+      header.declaredNew != null &&
+      (header.declaredOld !== oldCount || header.declaredNew !== newCount)
+    ) {
+      warnings.push(
+        `Adjusted the hunk at diff line ${headerLine} from ` +
+          `@@ -${header.oldStart},${header.declaredOld} +${header.newStart},${header.declaredNew} ` +
+          `to @@ -${oldStart},${oldCount} +${newStart},${newCount} to match the hunk body.`,
+      );
     }
 
-    if (oldRemaining > 0 || newRemaining > 0) {
-      return {
-        text: output.join("\n"),
-        error:
-          `The hunk at line ${headerLine} ended early: expected ${oldRemaining} more old ` +
-          `line(s) and ${newRemaining} more new line(s). The reply is probably truncated.`,
-      };
-    }
+    const suffix = header.suffix === "" ? "" : ` ${header.suffix}`;
+
+    output.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`);
+    output.push(...body);
+    previousOldEnd = oldStart + Math.max(oldCount, 1);
+    previousNewEnd = newStart + Math.max(newCount, 1);
   }
 
-  return { text: output.join("\n") };
+  return { text: output.join("\n"), warnings };
 }
 
 function parseDiffText(
@@ -1201,6 +1266,10 @@ function parseDiffText(
     });
 
     return;
+  }
+
+  for (const message of normalized.warnings) {
+    warnings.push({ message, kind: "info" });
   }
 
   try {

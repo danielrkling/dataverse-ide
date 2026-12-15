@@ -2257,6 +2257,15 @@ async function createBuildOptions(
     outfile: request.outfile,
     logLevel: "silent",
     /*
+     * Packages with "sideEffects": false often still contain bare imports
+     * (the Solid signals package does). Dropping them is the intended tree
+     * shaking, but esbuild warns on every one of them. Keep those warnings
+     * out of the build log; real resolution failures still fail the build.
+     */
+    logOverride: {
+      "ignored-bare-import": "silent",
+    },
+    /*
      * Needed for the dependency set handed back to watch mode. The metafile
      * is only used to decide which files can trigger a rebuild.
      */

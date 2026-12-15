@@ -24,6 +24,7 @@ const EXTENSION_ICON_FILES: Record<string, string> = {
   welcome: "welcome.svg",
   markdown: "markdown.svg",
   "ai-chat": "ai-chat.svg",
+  "chat-bridge": "chat-bridge.svg",
   vsix: "vsix.svg",
 };
 

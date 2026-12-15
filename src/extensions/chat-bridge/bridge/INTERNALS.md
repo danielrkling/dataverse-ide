@@ -17,7 +17,7 @@ decides:
 | Clipboard contains | Action                                                                 |
 | ------------------ | ---------------------------------------------------------------------- |
 | only a READ block  | Read the requested files, open the response, copy it to the clipboard. |
-| only a patch       | Run `Chat Bridge: Apply from Clipboard`.                                |
+| only a patch       | Run `Chat Bridge: Apply from Clipboard`.                               |
 | both               | Ask whether to answer the READ request first or apply the patch.       |
 | neither            | Offer to copy the combined instructions.                               |
 
@@ -70,17 +70,20 @@ The response is flatten-style Markdown:
 ```
 ````
 
-It is opened in an editor and copied to the clipboard. Paste it back into the chat.
+It is copied to the clipboard. Paste it back into the chat. The optional
+`dataverseIde.bridge.openResponseInEditor` setting (off by default) also opens the response in an
+untitled editor.
 
 ## Limits and safety
 
-| Setting                             | Default   | Purpose                                                     |
-| ----------------------------------- | --------- | ----------------------------------------------------------- |
-| `dataverseIde.bridge.maxFiles`      | `40`      | Maximum files in one READ response.                         |
-| `dataverseIde.bridge.maxTotalBytes` | `1000000` | Maximum total content bytes.                                |
-| `dataverseIde.bridge.maxFileBytes`  | `400000`  | Larger files are skipped; request a line range.             |
-| `dataverseIde.bridge.allowSecrets`  | `false`   | Include `.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc. |
-| `dataverseIde.bridge.exclude`       | `[]`      | Extra glob patterns excluded from READ responses.           |
+| Setting                                    | Default   | Purpose                                                     |
+| ------------------------------------------ | --------- | ----------------------------------------------------------- |
+| `dataverseIde.bridge.maxFiles`             | `40`      | Maximum files in one READ response.                         |
+| `dataverseIde.bridge.maxTotalBytes`        | `1000000` | Maximum total content bytes.                                |
+| `dataverseIde.bridge.maxFileBytes`         | `400000`  | Larger files are skipped; request a line range.             |
+| `dataverseIde.bridge.allowSecrets`         | `false`   | Include `.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc. |
+| `dataverseIde.bridge.exclude`              | `[]`      | Extra glob patterns excluded from READ responses.           |
+| `dataverseIde.bridge.openResponseInEditor` | `false`   | Also open the response in an untitled editor.               |
 
 - Binary files are skipped with a note.
 - When a limit stops the response, the chat gets a note naming the limit and can refine the

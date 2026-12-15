@@ -9,6 +9,7 @@ import { applyEditsToText, type ApplyOptions } from "./apply.js";
 import { analyzeFullFileReplacement, countFileLines } from "./guard.js";
 
 import {
+  cleanPathCandidate,
   parsePatchDocument,
   type ParsedPatchDocument,
   type PatchEdit,
@@ -631,6 +632,40 @@ function lineStats(
   return { added, removed };
 }
 
+const MAX_NOTIFICATION_FILES = 8;
+
+function formatNotificationFiles(files: AppliedFile[]): string {
+  if (files.length === 0) {
+    return "";
+  }
+
+  const lines = files.slice(0, MAX_NOTIFICATION_FILES).map((file) => {
+    const kind = file.before === undefined ? "A" : file.after === undefined ? "D" : "M";
+    const stats = lineStats(file.before, file.after);
+
+    return `${kind} ${file.path} (+${stats.added} −${stats.removed})`;
+  });
+
+  if (files.length > MAX_NOTIFICATION_FILES) {
+    lines.push(`… and ${files.length - MAX_NOTIFICATION_FILES} more file(s)`);
+  }
+
+  return lines.join("\n");
+}
+
+function formatNotificationTotals(files: AppliedFile[]): string {
+  let added = 0;
+  let removed = 0;
+
+  for (const file of files) {
+    const stats = lineStats(file.before, file.after);
+    added += stats.added;
+    removed += stats.removed;
+  }
+
+  return `+${added} −${removed}`;
+}
+
 type GuardFinding = {
   file: AppliedFile;
   oldLines: number;
@@ -870,12 +905,156 @@ function fencedBlock(language: string, content: string): string {
   return `${fence}${language}\n${content.replace(/\s+$/, "")}\n${fence}`;
 }
 
+function normalizeFailedFilePath(
+  raw: string | undefined,
+  stripDiffPrefix = false,
+): string | undefined {
+  if (raw == null) {
+    return undefined;
+  }
+
+  let value = raw
+    .trim()
+    .replace(/\t.*$/, "")
+    .replace(/^["']|["']$/g, "");
+
+  if (value === "" || value === "/dev/null") {
+    return undefined;
+  }
+
+  if (stripDiffPrefix) {
+    value = value.replace(/^[ab]\//, "");
+  }
+
+  const path = cleanPathCandidate(value, true);
+
+  return path == null || path === "/dev/null" ? undefined : path;
+}
+
+/*
+ * Best-effort path extraction from raw patch fragments in parse warnings, so
+ * "Copy Report + Context" can include the current file contents even when no
+ * edit was produced.
+ */
+function extractPathsFromWarnings(warnings: PatchWarning[]): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined, stripDiffPrefix = false): void => {
+    const path = normalizeFailedFilePath(raw, stripDiffPrefix);
+
+    if (path == null) {
+      return;
+    }
+
+    const key = path.toLowerCase();
+
+    if (!seen.has(key)) {
+      seen.add(key);
+      paths.push(path);
+    }
+  };
+
+  for (const warning of warnings) {
+    if (warning.raw == null) {
+      continue;
+    }
+
+    for (const line of warning.raw.split(/\r?\n/)) {
+      const gitHeader = /^\s*diff --git\s+a\/(\S+)\s+b\/(\S+)/.exec(line);
+
+      if (gitHeader != null) {
+        add(gitHeader[1]);
+        add(gitHeader[2]);
+        continue;
+      }
+
+      const oldFile = /^\s*---\s+(.+)$/.exec(line);
+
+      if (oldFile != null) {
+        add(oldFile[1], true);
+        continue;
+      }
+
+      const newFile = /^\s*\+\+\+\s+(.+)$/.exec(line);
+
+      if (newFile != null) {
+        add(newFile[1], true);
+        continue;
+      }
+
+      const marker =
+        /^\s*(?:#{1,6}\s+)?(?:\*\*|__)?(?:delete\s+file|file(?:\s*name)?|path)(?:\*\*|__)?\s*:\s*(.+?)\s*$/i.exec(
+          line,
+        );
+
+      if (marker != null) {
+        add(marker[1]);
+        continue;
+      }
+
+      const banner = /^\s*={3,}\s*FILE\s*:\s*(.+?)\s*={3,}\s*$/i.exec(line);
+
+      if (banner != null) {
+        add(banner[1]);
+        continue;
+      }
+
+      const codex = /^\s*\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+?)\s*$/i.exec(line);
+
+      if (codex != null) {
+        add(codex[1]);
+        continue;
+      }
+
+      const xml = /<file_path>\s*([^<]*?)\s*<\/file_path>/i.exec(line);
+
+      if (xml != null) {
+        add(xml[1]);
+      }
+    }
+  }
+
+  return paths;
+}
+
+function failedPathsFromOutcome(outcome: ApplyOutcome): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (path: string | undefined): void => {
+    if (path == null || path.trim() === "") {
+      return;
+    }
+
+    const key = path.toLowerCase();
+
+    if (!seen.has(key)) {
+      seen.add(key);
+      paths.push(path);
+    }
+  };
+
+  for (const failure of outcome.failures) {
+    add(failure.path);
+
+    for (const path of extractPathsFromWarnings([{ message: failure.reason, raw: failure.raw }])) {
+      add(path);
+    }
+  }
+
+  return paths;
+}
+
 function formatReport(outcome: ApplyOutcome): string {
   const lines: string[] = ["# Chat patch report", ""];
   const appliedCount = outcome.applied.length;
+  const hasParseIssues = outcome.parseWarnings.length > 0;
 
   if (appliedCount === 0 && outcome.failures.length === 0) {
-    lines.push("No edits were found in the pasted text.");
+    lines.push(
+      hasParseIssues
+        ? `No edits were applied; ${outcome.parseWarnings.length} patch issue(s) found while parsing.`
+        : "No edits were found in the pasted text.",
+    );
   } else {
     lines.push(
       appliedCount > 0
@@ -894,7 +1073,12 @@ function formatReport(outcome: ApplyOutcome): string {
   }
 
   if (outcome.parseWarnings.length > 0) {
-    lines.push("", "## Warnings");
+    const heading =
+      appliedCount === 0 && outcome.failures.length === 0 && hasParseIssues
+        ? "## Errors"
+        : "## Warnings";
+
+    lines.push("", heading);
 
     for (const warning of outcome.parseWarnings) {
       lines.push(`- ${warning.message}`);
@@ -922,9 +1106,12 @@ function formatReport(outcome: ApplyOutcome): string {
   if (appliedCount === 0 && outcome.failures.length === 0) {
     lines.push(
       "",
-      "No block was applied. Ask the chat to resend the change as complete files (or a " +
-        "unified diff for files too large to reproduce), or run " +
-        "`Chat Bridge: Copy Chat Instructions` and paste the instructions before asking again.",
+      hasParseIssues
+        ? "Fix the issue(s) above and resend the patch, or ask the chat to resend the change " +
+            "as complete files (or a unified diff for files too large to reproduce)."
+        : "No block was applied. Ask the chat to resend the change as complete files (or a " +
+            "unified diff for files too large to reproduce), or run " +
+            "`Chat Bridge: Copy Chat Instructions` and paste the instructions before asking again.",
     );
   }
 
@@ -1239,8 +1426,9 @@ export const MANIFEST = {
         default: false,
         scope: "window",
         markdownDescription:
-          "When SEARCH text matches more than one place, apply the first match instead of " +
-          "failing. Off by default so a too-short search block cannot edit the wrong spot.",
+          "**Advanced:** When SEARCH text matches more than one place, apply the first match " +
+          "instead of failing. Off by default so a too-short search block cannot edit the " +
+          "wrong spot.",
       },
       [`${CONFIG_SECTION}.${SETTING_STRIP_LINE_NUMBERS}`]: {
         type: "boolean",
@@ -1265,13 +1453,11 @@ export const MANIFEST = {
         default: DEFAULT_REPLY_FORMAT,
         scope: "window",
         markdownDescription:
-          "Response format requested by `Chat Bridge: Copy Chat Instructions`. The default " +
-          "`wrapped` puts one outer four-backtick block around all files, with each file " +
-          "as a complete file or a per-file diff, giving one code-block Copy target across " +
-          "chat clients. `full` uses per-file fences, `nofence` uses explicit === FILE === " +
-          "markers for apps that strip code fences, `diff` asks for a unified diff, " +
-          "`search` for SEARCH/REPLACE blocks, and `compact` for the shortest full-file " +
-          "instructions.",
+          "Response format requested by `Chat Bridge: Copy Chat Instructions`. Recommended " +
+          "formats are `wrapped` (the default: one outer four-backtick block with each file " +
+          "as a complete file or per-file diff) and `full` (per-file fences). Advanced " +
+          "formats are `nofence` (explicit === FILE === markers for apps that strip code " +
+          "fences), `diff` (unified diff), and `search` (SEARCH/REPLACE blocks).",
       },
       [`${CONFIG_SECTION}.${SETTING_GUARD_FULL_FILES}`]: {
         type: "boolean",
@@ -1289,18 +1475,18 @@ export const MANIFEST = {
         maximum: 100,
         scope: "window",
         markdownDescription:
-          "Warn when a full-file replacement keeps fewer than this percentage of the " +
-          "original lines (for files with at least 20 lines). Set `0` to disable the " +
-          "shrink check; placeholder checks still run.",
+          "**Advanced:** Warn when a full-file replacement keeps fewer than this percentage " +
+          "of the original lines (for files with at least 20 lines). Set `0` to disable " +
+          "the shrink check; placeholder checks still run.",
       },
       [`${CONFIG_SECTION}.${SETTING_EXTERNAL_CHANGE_GUARD}`]: {
         type: "boolean",
         default: false,
         scope: "window",
         markdownDescription:
-          "Add an advisory warning when a file changed outside the Chat Bridge loop since it " +
-          "was last fully read or successfully patched. Multi-round chat edits update the " +
-          "baseline, so they do not trigger this. Off by default.",
+          "**Advanced:** Add an advisory warning when a file changed outside the Chat Bridge " +
+          "loop since it was last fully read or successfully patched. Multi-round chat edits " +
+          "update the baseline, so they do not trigger this. Off by default.",
       },
     },
   },
@@ -1486,6 +1672,75 @@ export default {
       await vscode.env.clipboard.writeText(lastReport);
       void vscode.window.showInformationMessage(
         "Chat Bridge: report copied. Paste it into the chat to fix failed edits.",
+      );
+    }
+
+    async function copyReportWithContext(report: string, rawPaths: string[]): Promise<void> {
+      const paths: string[] = [];
+      const seen = new Set<string>();
+
+      for (const rawPath of rawPaths) {
+        const path = rawPath.trim();
+
+        if (path === "" || path === "/dev/null") {
+          continue;
+        }
+
+        const key = path.toLowerCase();
+
+        if (!seen.has(key)) {
+          seen.add(key);
+          paths.push(path);
+        }
+      }
+
+      const sections: string[] = [];
+      let included = 0;
+
+      for (const path of paths) {
+        const resolved = await resolveWorkspacePath(vscode, workspaceRootUri, path, false);
+
+        if ("error" in resolved) {
+          sections.push(`### \`${path}\`\n\n_${resolved.error}_`);
+          continue;
+        }
+
+        const content = await readWorkspaceText(vscode, resolved.uri);
+
+        if (content === undefined) {
+          sections.push(`### \`${resolved.path}\`\n\n_Could not read this file as text._`);
+          continue;
+        }
+
+        included += 1;
+        sections.push(`### \`${resolved.path}\`\n\n${fencedBlock("text", content.trimEnd())}`);
+      }
+
+      const context =
+        sections.length === 0
+          ? "## Failed file context\n\nNo failed file contents were available."
+          : "## Failed file context\n\nCurrent workspace contents for the files mentioned " +
+            "in the failed edits:\n\n" +
+            sections.join("\n\n");
+      const text = `${report.replace(/\s+$/, "")}\n\n${context}\n`;
+
+      try {
+        await vscode.env.clipboard.writeText(text);
+      } catch (error) {
+        void vscode.window.showErrorMessage(
+          `Chat Bridge: could not write the report to the clipboard (${
+            error instanceof Error ? error.message : String(error)
+          }).`,
+        );
+
+        return;
+      }
+
+      void vscode.window.showInformationMessage(
+        included > 0
+          ? `Chat Bridge: report copied with ${included} failed file(s) of context. ` +
+              "Paste it into the chat to fix the failed edits."
+          : "Chat Bridge: report copied. Paste it into the chat to fix failed edits.",
       );
     }
 
@@ -1706,6 +1961,38 @@ export default {
           applying = false;
           guardOwned = false;
 
+          if (parsed.warnings.length > 0) {
+            const firstIssue = parsed.warnings[0].message.split("\n")[0];
+            const issueSummary =
+              parsed.warnings.length === 1
+                ? firstIssue
+                : `${firstIssue} (+${parsed.warnings.length - 1} more issue(s))`;
+            const failedPaths = extractPathsFromWarnings(parsed.warnings);
+            const parseActions = ["Copy Report", "Copy Instructions"];
+
+            if (failedPaths.length > 0) {
+              parseActions.push("Copy Report + Context");
+            }
+
+            const choice = await vscode.window.showWarningMessage(
+              `Chat Bridge: patch could not be applied — ${issueSummary} Choose Copy Report ` +
+                "to see the details and paste them back to the chat.",
+              ...parseActions,
+            );
+
+            if (choice === "Copy Report") {
+              await copyReport();
+            } else if (choice === "Copy Report + Context") {
+              await copyReportWithContext(lastReport, failedPaths);
+            } else if (choice === "Copy Instructions") {
+              await vscode.env.clipboard.writeText(
+                buildBridgeInstructions(configuration.replyFormat),
+              );
+            }
+
+            return;
+          }
+
           const choice = await vscode.window.showWarningMessage(
             "Chat Bridge: no patch blocks found. Ask the chat for complete files using " +
               "`### File: path` plus a fenced block, or a unified diff for files too large to " +
@@ -1781,6 +2068,7 @@ export default {
         const actionableWarnings = outcome.parseWarnings.filter(
           (warning) => warning.kind !== "info",
         );
+        const failurePaths = failedPathsFromOutcome(outcome);
 
         if (batch != null) {
           actions.push("Undo");
@@ -1794,6 +2082,10 @@ export default {
           actions.push("Copy Report");
         }
 
+        if (outcome.failures.length > 0) {
+          actions.push("Copy Report + Context");
+        }
+
         /*
          * The write is finished. Release the guard before awaiting the
          * notification, otherwise a failure notification left on screen makes
@@ -1803,16 +2095,23 @@ export default {
         guardOwned = false;
 
         let choice: string | undefined;
+        const notificationFiles = formatNotificationFiles(outcome.applied);
+        const notificationList = notificationFiles === "" ? "" : `\n${notificationFiles}`;
+        const notificationTotals = formatNotificationTotals(outcome.applied);
 
         if (outcome.failures.length > 0) {
           const warningPart =
             actionableWarnings.length > 0
               ? `; ${actionableWarnings.length} warning(s) need attention`
               : "";
+          const appliedPart =
+            outcome.applied.length > 0
+              ? `applied ${outcome.applied.length} file(s) (${notificationTotals})`
+              : "applied 0 file(s)";
 
           choice = await vscode.window.showWarningMessage(
-            `Chat Bridge: applied ${outcome.applied.length} file(s); ` +
-              `${outcome.failures.length} failed${warningPart}.`,
+            `Chat Bridge: ${appliedPart}; ` +
+              `${outcome.failures.length} failed${warningPart}.${notificationList}`,
             ...actions,
           );
         } else if (outcome.applied.length === 0) {
@@ -1822,14 +2121,15 @@ export default {
           );
         } else if (actionableWarnings.length > 0) {
           choice = await vscode.window.showWarningMessage(
-            `Chat Bridge: applied ${outcome.applied.length} file(s); ` +
+            `Chat Bridge: applied ${outcome.applied.length} file(s) (${notificationTotals}); ` +
               `${actionableWarnings.length} warning(s) need attention. ` +
-              "Choose Copy Report for details.",
+              `Choose Copy Report for details.${notificationList}`,
             ...actions,
           );
         } else {
           choice = await vscode.window.showInformationMessage(
-            `Chat Bridge: applied ${outcome.replacements} edit(s) to ${outcome.applied.length} file(s).`,
+            `Chat Bridge: applied ${outcome.replacements} edit(s) to ${outcome.applied.length} file(s) (${notificationTotals}).` +
+              notificationList,
             ...actions,
           );
         }
@@ -1847,6 +2147,8 @@ export default {
           }
         } else if (choice === "Copy Report") {
           await copyReport();
+        } else if (choice === "Copy Report + Context") {
+          await copyReportWithContext(report, failurePaths);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

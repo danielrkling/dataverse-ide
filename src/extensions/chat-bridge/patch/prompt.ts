@@ -11,12 +11,13 @@
  * presets.
  */
 
-export type PatchReplyFormat = "full" | "wrapped" | "nofence" | "diff" | "search" | "compact";
+export type PatchReplyFormat = "full" | "wrapped" | "nofence" | "diff" | "search";
 
 export type PatchReplyFormatInfo = {
   id: PatchReplyFormat;
   label: string;
   description: string;
+  group: "recommended" | "advanced";
 };
 
 export const PATCH_REPLY_FORMATS: PatchReplyFormatInfo[] = [
@@ -24,32 +25,32 @@ export const PATCH_REPLY_FORMATS: PatchReplyFormatInfo[] = [
     id: "wrapped",
     label: "Wrapped files (full or diff, default)",
     description: "One outer four-backtick block; each file is a complete file or a per-file diff.",
+    group: "recommended",
   },
   {
     id: "full",
     label: "Full files (per-file fences)",
     description: "One complete replacement file per changed file; diff only for huge files.",
+    group: "recommended",
   },
   {
     id: "nofence",
     label: "Full files, no code fences",
     description:
       "Explicit === FILE === / === END FILE === markers for apps that strip code fences.",
+    group: "advanced",
   },
   {
     id: "diff",
     label: "Unified diff",
     description: "One diff per file; best when the chat produces diffs reliably.",
+    group: "advanced",
   },
   {
     id: "search",
     label: "SEARCH / REPLACE",
     description: "Targeted old/new blocks; best for tiny, whitespace-sensitive edits.",
-  },
-  {
-    id: "compact",
-    label: "Compact full files",
-    description: "Shortest full-file instructions, with no diff fallback explanation.",
+    group: "advanced",
   },
 ];
 
@@ -58,7 +59,6 @@ export const DEFAULT_REPLY_FORMAT: PatchReplyFormat = "wrapped";
 export function normalizeReplyFormat(value: unknown): PatchReplyFormat {
   return value === "diff" ||
     value === "search" ||
-    value === "compact" ||
     value === "full" ||
     value === "wrapped" ||
     value === "nofence"
@@ -79,6 +79,16 @@ const DIFF_EXAMPLE = `\`\`\`diff
 +new line
 \`\`\``;
 
+const BARE_HUNK_EXAMPLE = `\`\`\`diff
+--- a/path/to/file.ts
++++ b/path/to/file.ts
+@@
+-old line
++new line
+\`\`\``;
+
+const DELETE_EXAMPLE = `### Delete File: path/to/obsolete-file.ts`;
+
 const SEARCH_MARKER = "<".repeat(7);
 const SEPARATOR_MARKER = "=".repeat(7);
 const REPLACE_MARKER = ">".repeat(7);
@@ -97,10 +107,18 @@ export function buildPatchPrompt(format: PatchReplyFormat): string {
 
 ${DIFF_EXAMPLE}
 
+If you are unsure of the line numbers, a bare @@ hunk works too:
+
+${BARE_HUNK_EXAMPLE}
+
+To delete a file, use:
+
+${DELETE_EXAMPLE}
+
 Rules:
 - Only include files that actually change. Do not repeat unchanged files.
 - Paths are workspace-relative, with a/ and b/ prefixes.
-- Include 3 lines of context and correct @@ line numbers. Add one diff per file.
+- Include 3 lines of context. @@ line numbers are only hints; keep the hunk line counts consistent with the lines you include. Add one diff per file.
 - Put nothing else in the fence; I paste your reply back unchanged.
 
 If a diff is not practical, complete replacement files also work:
@@ -126,6 +144,17 @@ When you change files, wrap the entire patch in one four-backtick markdown block
 -old line
 +new line
 \`\`\`
+
+### File: path/to/unsure-line-numbers.ts
+\`\`\`diff
+--- a/path/to/unsure-line-numbers.ts
++++ b/path/to/unsure-line-numbers.ts
+@@
+-old line
++new line
+\`\`\`
+
+### Delete File: path/to/obsolete-file.ts
 \`\`\`\`
 
 Rules:
@@ -134,6 +163,8 @@ Rules:
 * Only include files that actually change. Do not repeat unchanged files.
 * A full-file block must contain the complete file: no "...", no skipped sections, no placeholders.
 * A diff block must use the same workspace-relative path in the heading and in the ---/+++ headers.
+* A diff hunk can use exact \`@@ -start,count +start,count @@\` line ranges or a bare \`@@\` when line numbers are uncertain.
+* Diffs are matched mainly by their context and removed lines, so focus on exact context and changed lines; @@ line numbers are only hints.
 * Use three-backtick fences inside the outer four-backtick block.
 * To delete a file, put "### Delete File: path/to/file.ts" inside the outer block instead of a fenced block.
 * I copy it with the code block's Copy button.`;
@@ -154,7 +185,15 @@ Rules:
 
 If a file is too large to reproduce completely and reliably, use a unified diff instead:
 
-${DIFF_EXAMPLE}`;
+${DIFF_EXAMPLE}
+
+A bare @@ hunk without line numbers works too:
+
+${BARE_HUNK_EXAMPLE}
+
+To delete a file, use:
+
+${DELETE_EXAMPLE}`;
 
     case "search":
       return `When you change files, use SEARCH/REPLACE blocks:
@@ -170,14 +209,11 @@ Rules:
 
 If a larger rewrite is needed, complete replacement files also work:
 
-${FULL_FILE_EXAMPLE}`;
-
-    case "compact":
-      return `Reply with complete replacement files only. For each changed file:
-
 ${FULL_FILE_EXAMPLE}
 
-Only changed files. Use the exact workspace-relative path and four-backtick fences. No "...", no skipped sections, no diffs, no unchanged files. To delete a file, use "### Delete File: path/to/file.ts".`;
+To delete a file, use:
+
+${DELETE_EXAMPLE}`;
 
     case "full":
     default:
@@ -196,7 +232,11 @@ Rules:
 
 If a file is too large to reproduce completely and reliably, use a unified diff instead:
 
-${DIFF_EXAMPLE}`;
+${DIFF_EXAMPLE}
+
+A bare @@ hunk without line numbers works too:
+
+${BARE_HUNK_EXAMPLE}`;
   }
 }
 

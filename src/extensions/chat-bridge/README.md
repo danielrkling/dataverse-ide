@@ -18,14 +18,17 @@ The chat never gets direct tool access; everything moves through the clipboard.
    `Ctrl+Alt+V` / `Cmd+Alt+V` (Smart Paste) or `Ctrl+Alt+R` / `Cmd+Alt+R` (context only).
 4. Paste the context response back into the chat.
 5. When the chat sends a wrapped patch, copy the outer code block and press `Ctrl+Alt+V`.
-6. If blocks fail or are skipped, choose **Copy Report** and paste it back.
+6. If blocks fail or are skipped, choose **Copy Report** and paste it back. When failed files exist,
+   **Copy Report + Context** also appends their current workspace contents so the chat can rewrite
+   the edits without another READ round trip.
 
 ## Combined instructions
 
 **Chat Bridge: Copy Instructions** copies the current patch preset plus the context request format. The
 default patch preset is **Wrapped files (full or diff)**. Use **Chat Bridge: Choose Reply
-Format** to switch presets; it updates the patch setting and copies the matching combined
-instructions.
+Format** to switch presets; the picker groups the recommended formats (`wrapped`, `full`) above
+the advanced ones (`nofence`, `diff`, `search`). It updates the patch setting and copies the
+matching combined instructions.
 
 The instruction block asks for:
 
@@ -50,6 +53,17 @@ unified diff:
 -old line
 +new line
 ```
+
+### File: path/to/unsure-line-numbers.ts
+```diff
+--- a/path/to/unsure-line-numbers.ts
++++ b/path/to/unsure-line-numbers.ts
+@@
+-old line
++new line
+```
+
+### Delete File: path/to/obsolete-file.ts
 ````
 
 When you need more context, reply with a READ block instead of guessing, wrapped in one
@@ -78,12 +92,12 @@ actual copied prompt also includes wrapped LIST, SEARCH and GIT DIFF examples.
 
 **`Chat Bridge: Smart Paste from Clipboard`** — `Ctrl+Alt+V` / `Cmd+Alt+V`
 
-| Clipboard contains     | Action                                                                    |
-| ---------------------- | ------------------------------------------------------------------------- |
-| only a context request | build the requested context, open the response, copy it to the clipboard. |
-| only a patch           | Run the patch pipeline.                                                   |
-| both                   | Ask whether to answer the context request first or apply the patch.       |
-| neither                | Offer to copy the combined instructions.                                  |
+| Clipboard contains     | Action                                                              |
+| ---------------------- | ------------------------------------------------------------------- |
+| only a context request | build the requested context and copy the response to the clipboard. |
+| only a patch           | Run the patch pipeline.                                             |
+| both                   | Ask whether to answer the context request first or apply the patch. |
+| neither                | Offer to copy the combined instructions.                            |
 
 Direct commands remain:
 
@@ -118,7 +132,8 @@ node_modules/**/*.d.ts
 - Limits: `maxFiles`, `maxTotalBytes`, `maxFileBytes`; a line-range request can read from a
   larger file. Truncation is reported in the response and the output channel.
 
-The response is flatten-style Markdown, opened in an editor and copied to the clipboard:
+The response is flatten-style Markdown and is copied to the clipboard. Set
+`dataverseIde.bridge.openResponseInEditor` to also open it in an untitled editor (off by default):
 
 ````markdown
 ## `src/app.ts`
@@ -174,7 +189,8 @@ path: src/**
 One outer four-backtick block containing a `### File:` heading per changed file:
 
 - a normal fenced block = complete file replacement
-- a `diff` fenced block = per-file unified diff
+- a `diff` fenced block = per-file unified diff, with either `@@ -start,count +start,count @@` or a bare `@@` hunk
+- `### Delete File: path` = delete the file
 
 This gives one code-block Copy target in ChatGPT, Gemini, and Claude. If the whole response is
 copied instead, the parser unwraps the outer block.
@@ -196,8 +212,20 @@ A `delete` fence under a normal file heading, a unified diff with `+++ /dev/null
 
 ### Unified diff
 
-A `diff` fence with `--- a/path`, `+++ b/path`, and `@@` hunks. Git-style `diff --git` headers
-and bare hunks under a file heading work too. Stripped blank context lines are restored.
+A `diff` fence with `--- a/path`, `+++ b/path`, and `@@` hunks. Git-style `diff --git` headers,
+bare `@@` hunks under a file heading, and out-of-order or slightly miscounted `@@` headers work
+too: hunks are matched by their context and removed lines, with `@@` line numbers treated as
+hints. Stripped blank context lines are restored.
+
+````text
+```diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@
+-const answer = 41;
++const answer = 42;
+```
+````
 
 ### SEARCH / REPLACE
 
@@ -229,7 +257,10 @@ separators are reported, not guessed.
 - The optional **external-change guard** (`externalChangeGuard`, off by default) warns when a
   file changed outside the Chat Bridge since it was last fully read or successfully patched. Normal
   multi-round chat edits update the baseline and do not trigger it. Baselines are session-local.
-- Unclosed fences and truncated hunks are reported in the notification and report.
+- Unclosed fences and mismatched hunks are reported in the notification and report. Parse failures
+  offer **Copy Report** instead of disappearing behind a "no patch blocks found" message.
+- Patch notifications list the changed files with their `+`/`−` line counts; the output channel has
+  the detailed per-file breakdown.
 
 ## Flatten
 
@@ -268,29 +299,29 @@ Detailed flatten settings live under `dataverseIde.flatten.*`:
 
 ### Bridge
 
-| Setting                                    | Default   | Purpose                                                                               |
-| ------------------------------------------ | --------- | ------------------------------------------------------------------------------------- |
-| `dataverseIde.bridge.maxFiles`             | `40`      | Maximum files in one context response.                                                |
-| `dataverseIde.bridge.maxTotalBytes`        | `1000000` | Maximum content bytes in one context response.                                        |
-| `dataverseIde.bridge.maxFileBytes`         | `400000`  | Larger files are skipped unless a line range is requested.                            |
-| `dataverseIde.bridge.searchMaxResults`     | `200`     | Maximum matching lines in one SEARCH request.                                         |
-| `dataverseIde.bridge.allowSecrets`         | `false`   | Include `.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc.                           |
-| `dataverseIde.bridge.exclude`              | `[]`      | Extra read exclusions; `node_modules`/`dist` are allowed.                             |
-| `dataverseIde.bridge.openResponseInEditor` | `true`    | Open the context response in an editor after copying it. Turn off for clipboard-only. |
+| Setting                                    | Default   | Purpose                                                                                          |
+| ------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------ |
+| `dataverseIde.bridge.maxFiles`             | `40`      | Maximum files in one context response.                                                           |
+| `dataverseIde.bridge.maxTotalBytes`        | `1000000` | Maximum content bytes in one context response.                                                   |
+| `dataverseIde.bridge.maxFileBytes`         | `400000`  | Larger files are skipped unless a line range is requested.                                       |
+| `dataverseIde.bridge.searchMaxResults`     | `200`     | Maximum matching lines in one SEARCH request.                                                    |
+| `dataverseIde.bridge.allowSecrets`         | `false`   | Include `.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc.                                      |
+| `dataverseIde.bridge.exclude`              | `[]`      | Extra read exclusions; `node_modules`/`dist` are allowed.                                        |
+| `dataverseIde.bridge.openResponseInEditor` | `false`   | Also open the context response in an editor after copying it. Off by default for clipboard-only. |
 
 ### Patch
 
-| Setting                                  | Default   | Purpose                                                                              |
-| ---------------------------------------- | --------- | ------------------------------------------------------------------------------------ |
-| `dataverseIde.patch.replyFormat`         | `wrapped` | `wrapped`, `full`, `nofence`, `diff`, `search`, or `compact`.                        |
-| `dataverseIde.patch.confirmApply`        | `false`   | Confirm before applying.                                                             |
-| `dataverseIde.patch.guardFullFiles`      | `true`    | Full-file placeholder/shrink checks.                                                 |
-| `dataverseIde.patch.guardShrinkPercent`  | `20`      | Shrink threshold for full-file replacements.                                         |
-| `dataverseIde.patch.fuzzyMatch`          | `true`    | Whitespace-insensitive SEARCH fallback.                                              |
-| `dataverseIde.patch.allowAmbiguous`      | `false`   | Apply the first ambiguous SEARCH match.                                              |
-| `dataverseIde.patch.stripLineNumbers`    | `true`    | Remove `12 \| code` prefixes.                                                        |
-| `dataverseIde.patch.externalChangeGuard` | `false`   | Warn when a file changed outside the bridge since it was last fully read or applied. |
-| `dataverseIde.patch.saveAfterApply`      | `true`    | Save changed files immediately.                                                      |
+| Setting                                  | Default   | Purpose                                                                                   |
+| ---------------------------------------- | --------- | ----------------------------------------------------------------------------------------- |
+| `dataverseIde.patch.replyFormat`         | `wrapped` | `wrapped`, `full`, `nofence`, `diff`, or `search`.                                        |
+| `dataverseIde.patch.confirmApply`        | `false`   | Confirm before applying.                                                                  |
+| `dataverseIde.patch.guardFullFiles`      | `true`    | Full-file placeholder/shrink checks.                                                      |
+| `dataverseIde.patch.guardShrinkPercent`  | `20`      | **Advanced:** shrink threshold for full-file replacements.                                |
+| `dataverseIde.patch.fuzzyMatch`          | `true`    | Whitespace-insensitive SEARCH fallback.                                                   |
+| `dataverseIde.patch.allowAmbiguous`      | `false`   | **Advanced:** apply the first ambiguous SEARCH match.                                     |
+| `dataverseIde.patch.stripLineNumbers`    | `true`    | Remove `12 \| code` prefixes.                                                             |
+| `dataverseIde.patch.externalChangeGuard` | `false`   | **Advanced:** warn when a file changed outside the bridge since it was last read/applied. |
+| `dataverseIde.patch.saveAfterApply`      | `true`    | Save changed files immediately.                                                           |
 
 ### Flatten
 

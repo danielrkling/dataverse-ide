@@ -85,6 +85,17 @@ const a = 1;
 -old line
 +new line
 ```
+
+### File: src/unsure-lines.ts
+```diff
+--- a/src/unsure-lines.ts
++++ b/src/unsure-lines.ts
+@@
+-old line
++new line
+```
+
+### Delete File: src/obsolete.ts
 ````
 `````
 
@@ -141,7 +152,17 @@ Unified diff deletion (`+++ /dev/null`) and Codex `*** Delete File:` are support
 ````
 
 Use this when a file is too large to reproduce completely. Git-style `diff --git` headers and
-bare `@@` hunks under a file heading also work.
+bare `@@` hunks under a file heading also work:
+
+````markdown
+```diff
+--- a/src/app.ts
++++ b/src/app.ts
+@@
+-const answer = 41;
++const answer = 42;
+```
+````
 
 ### SEARCH / REPLACE
 
@@ -221,10 +242,10 @@ survive copy operations which remove Markdown syntax.
 | --------------------------------------- | --------- | ------------------------------------------------------------------------ |
 | `dataverseIde.patch.confirmApply`       | `false`   | Ask before applying. Leave off for the fast clipboard loop.              |
 | `dataverseIde.patch.fuzzyMatch`         | `true`    | Retry a missing SEARCH with whitespace-insensitive line matching.        |
-| `dataverseIde.patch.allowAmbiguous`     | `false`   | Apply the first match when SEARCH matches several places.                |
+| `dataverseIde.patch.allowAmbiguous`     | `false`   | **Advanced:** apply the first match when SEARCH matches several places.  |
 | `dataverseIde.patch.stripLineNumbers`   | `true`    | Remove `12 \| code` prefixes from SEARCH/REPLACE blocks.                 |
 | `dataverseIde.patch.saveAfterApply`     | `true`    | Save changed files immediately.                                          |
-| `dataverseIde.patch.replyFormat`        | `wrapped` | Preset: `wrapped`, `full`, `nofence`, `diff`, `search`, or `compact`.    |
+| `dataverseIde.patch.replyFormat`        | `wrapped` | Preset: `wrapped`, `full`, `nofence`, `diff`, or `search`.               |
 | `dataverseIde.patch.guardFullFiles`     | `true`    | Check full-file replacements for placeholders and suspicious shrink.     |
 | `dataverseIde.patch.guardShrinkPercent` | `20`      | Warn when a full-file replacement keeps less than this percent of lines. |
 
@@ -271,8 +292,12 @@ summary. Undo walks backward through those batches; redo walks forward again.
 - With fuzzy matching enabled, whole lines are compared after trimming indentation and
   collapsing repeated spaces. A fuzzy match must still be unique.
 - Blank context lines whose leading space was stripped by the chat client are restored before
-  parsing. If a hunk's `@@` counts do not match the reply, the report names the hunk and the
-  missing lines instead of showing a cryptic parser error.
+  parsing. Unified diff hunks are matched by their context and removed lines, so wrong or
+  out-of-order `@@` line numbers still apply. If a hunk's `@@` counts disagree with its body,
+  the parser corrects the counts and notes the adjustment in the report. Bare `@@` headers are
+  supported under a file heading.
+- A diff hunk that cannot be matched against the file fails with the specific hunk line and a
+  report you can paste back to the chat.
 - Line endings are preserved. A CRLF file edited with an LF patch stays CRLF.
 - Edits for one file are applied atomically: if one block fails, that file is left untouched.
   Other files in the same reply can still be applied.
@@ -325,7 +350,11 @@ Every apply writes a structured block to **Output → Dataverse IDE: chat-bridge
 ````
 
 Failures appear as `! path — reason`. Undo and redo also log a one-line batch summary.
-Use **Copy Report** for the full failure blocks and raw patch text.
+Notifications include a quick list of changed files with `+`/`−` line counts. Parse failures
+offer **Copy Report** so malformed or unappliable diffs can be sent back to the chat.
+Use **Copy Report** for the full failure blocks and raw patch text. When failed files are known,
+**Copy Report + Context** appends a `## Failed file context` section containing each failed
+file's current workspace contents, closing the failure → re-read loop in one paste.
 
 ## Safety
 
