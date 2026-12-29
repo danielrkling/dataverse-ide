@@ -1,16 +1,18 @@
 /*
  * Workspace identity carried in the URL hash.
  *
- * Local folder handles cannot be serialized into a hash - they resolve
- * through the recents store (idb), so the hash carries the recents record
- * id. OPFS workspaces resolve by directory name.
+ * All workspaces are mirror workspaces, so the canonical format is just the
+ * workspace id: #/workspace/<id> (the internal "mirror:" prefix is omitted).
+ * Legacy opfs/local/mirror hashes are still parsed so older URLs migrate.
  *
- * Format:  #/workspace/opfs/<name>      | #/workspace/local/<record-id>
+ * Legacy formats: #/workspace/opfs/<name> | #/workspace/local/<record-id>
+ *                | #/workspace/mirror/<record-id>
  */
 
 const HASH_PREFIX = "#/workspace/";
 
-export type WorkspaceHashTarget = { kind: "opfs"; name: string } | { kind: "local"; id: string };
+export type WorkspaceHashTarget =
+  { kind: "opfs"; name: string } | { kind: "local"; id: string } | { kind: "mirror"; id: string };
 function decodeSegment(value: string): string | null {
   try {
     const decoded = decodeURIComponent(value);
@@ -35,22 +37,35 @@ export function parseWorkspaceHash(
   const rest = hash.slice(HASH_PREFIX.length);
   const slashIndex = rest.indexOf("/");
 
-  if (slashIndex <= 0) {
+  if (slashIndex > 0) {
+    const kind = rest.slice(0, slashIndex);
+    const value = decodeSegment(rest.slice(slashIndex + 1));
+
+    if (value == null) {
+      return null;
+    }
+
+    if (kind === "opfs") {
+      return { kind: "opfs", name: value };
+    }
+
+    if (kind === "mirror") {
+      return { kind: "mirror", id: value };
+    }
+
+    return { kind: "local", id: value };
+  }
+
+  const id = decodeSegment(rest);
+
+  if (id == null) {
     return null;
   }
 
-  const kind = rest.slice(0, slashIndex);
-  const value = decodeSegment(rest.slice(slashIndex + 1));
-
-  if (value == null) {
-    return null;
-  }
-
-  if (kind === "opfs") {
-    return { kind: "opfs", name: value };
-  }
-
-  return { kind: "local", id: value };
+  return {
+    kind: "mirror",
+    id: id.startsWith("mirror:") ? id : `mirror:${id}`,
+  };
 }
 
 export function opfsWorkspaceHash(name: string): string {
@@ -59,6 +74,12 @@ export function opfsWorkspaceHash(name: string): string {
 
 export function localWorkspaceHash(recordId: string): string {
   return `${HASH_PREFIX}local/${encodeURIComponent(recordId)}`;
+}
+
+export function mirrorWorkspaceHash(recordId: string): string {
+  const id = recordId.startsWith("mirror:") ? recordId.slice("mirror:".length) : recordId;
+
+  return `${HASH_PREFIX}${encodeURIComponent(id)}`;
 }
 
 /**
@@ -82,6 +103,10 @@ export function setWorkspaceHash(hash: string | null): void {
  */
 export function setWorkspaceTarget(target: WorkspaceHashTarget): void {
   setWorkspaceHash(
-    target.kind === "opfs" ? opfsWorkspaceHash(target.name) : localWorkspaceHash(target.id),
+    target.kind === "opfs"
+      ? opfsWorkspaceHash(target.name)
+      : target.kind === "mirror"
+        ? mirrorWorkspaceHash(target.id)
+        : localWorkspaceHash(target.id),
   );
 }

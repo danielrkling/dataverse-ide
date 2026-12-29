@@ -20,7 +20,9 @@
     "test:dataverse-schema": "node --experimental-strip-types tests/dataverseSchema.sanity.mts",
     "test:dataverse-solution": "tsx tests/dataverseSolution.sanity.mts",
     "test:ai-chat": "tsx tests/aiChatClient.sanity.mts && tsx tests/aiChatHarness.sanity.mts && tsx tests/aiChatTools.sanity.mts && tsx tests/aiChatUsage.sanity.mts",
-    "test:proxy": "tsx tests/proxy.sanity.mts"
+    "test:proxy": "tsx tests/proxy.sanity.mts",
+    "test:mirror": "tsx tests/mirrorSync.sanity.mts && tsx tests/gitVscodeHandle.sanity.mts",
+    "test:fs-broker": "tsx tests/fsBroker.sanity.mts"
   },
   "dependencies": {
     "@babel/core": "^7.29.7",

@@ -19,6 +19,7 @@ import type * as vscodeType from "vscode";
 
 import type { WorkspaceFs } from "./workspace.js";
 import { basename, dirname, normalizePath } from "./workspace.js";
+import type { FsBrokerClient } from "./fsBrokerClient.js";
 
 type PathLike = string | URL | Uint8Array;
 
@@ -52,6 +53,8 @@ export type FlushResult = {
   errors: string[];
   /** Workspace-relative paths mutated during the run. */
   changed: string[];
+  /** Optional per-path mutation kinds (broker mode reports deletes too). */
+  changes?: Array<{ path: string; kind: "write" | "delete" }>;
 };
 
 export type PreloadOptions = {
@@ -277,9 +280,12 @@ export function createRuntimeFs(options: {
   reader: WorkspaceFs;
   cwd?: string;
   writable?: boolean;
+  /** SharedArrayBuffer broker backend; when present sync fs is served directly. */
+  broker?: FsBrokerClient;
 }): RuntimeFs {
   const cwd = options.cwd ?? "/";
   const writable = options.writable ?? true;
+  const broker = options.broker;
   let pendingOperations = 0;
 
   /*
@@ -526,6 +532,10 @@ export function createRuntimeFs(options: {
    * remaining paths stay lazy and hydrate on demand.
    */
   async function preload(paths: string[], options: PreloadOptions = {}): Promise<PreloadResult> {
+    if (broker != null) {
+      return { files: 0, bytes: 0, skipped: 0 };
+    }
+
     const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
     let loaded = 0;
     let bytesLoaded = 0;
@@ -595,6 +605,16 @@ export function createRuntimeFs(options: {
   }
 
   function statOf(path: string): RuntimeStats {
+    if (broker != null) {
+      const stat = broker.stat(path);
+
+      if (stat == null) {
+        throw notFound(path);
+      }
+
+      return new RuntimeStats((stat.type & DIRECTORY) !== 0, stat);
+    }
+
     const stat = stats.get(path);
 
     if (stat != null) {
@@ -621,6 +641,14 @@ export function createRuntimeFs(options: {
     options?: string | { encoding?: string | null } | null,
   ): string | Buffer {
     const path = resolvePath(pathLike);
+
+    if (broker != null) {
+      const bytes = broker.readFile(path);
+      const encoding = encodingOf(options);
+
+      return encoding == null ? toBuffer(bytes) : toBuffer(bytes).toString(encoding);
+    }
+
     const bytes = files.get(path);
 
     if (bytes == null) {
@@ -646,6 +674,11 @@ export function createRuntimeFs(options: {
     const encoding = encodingOf(options);
     const bytes = encodeData(data, encoding);
 
+    if (broker != null) {
+      broker.writeFile(path, bytes);
+      return;
+    }
+
     learnFile(path, bytes);
     deleted.delete(path);
     overlay.push({ kind: "write", path, bytes });
@@ -654,6 +687,14 @@ export function createRuntimeFs(options: {
 
   function existsSync(pathLike: PathLike): boolean {
     const path = resolvePath(pathLike);
+
+    if (broker != null) {
+      try {
+        return broker.stat(path) != null;
+      } catch {
+        return false;
+      }
+    }
 
     if (deleted.has(path) || absent.has(path)) {
       return false;
@@ -673,6 +714,11 @@ export function createRuntimeFs(options: {
     const path = resolvePath(pathLike);
     assertWritable(path, "mkdir");
     const recursive = typeof options === "object" && options?.recursive === true;
+
+    if (broker != null) {
+      broker.createDirectory(path, recursive);
+      return;
+    }
 
     if (files.has(path)) {
       throw pathError("EEXIST", "mkdir", path);
@@ -709,6 +755,19 @@ export function createRuntimeFs(options: {
     options?: { withFileTypes?: boolean; encoding?: string } | string,
   ): string[] | RuntimeDirent[] {
     const path = resolvePath(pathLike);
+
+    if (broker != null) {
+      const entries = broker.readDirectory(path);
+
+      if (typeof options === "object" && options?.withFileTypes === true) {
+        return entries.map(([name, type]) =>
+          new RuntimeDirent(name, type === DIRECTORY, type !== DIRECTORY),
+        );
+      }
+
+      return entries.map(([name]) => name);
+    }
+
     const stat = stats.get(path);
 
     if (stat != null && (stat.type & DIRECTORY) === 0) {
@@ -734,6 +793,11 @@ export function createRuntimeFs(options: {
     const path = resolvePath(pathLike);
     assertWritable(path, "unlink");
 
+    if (broker != null) {
+      broker.deletePath(path, false, "unlink", false);
+      return;
+    }
+
     if (directories.has(path)) {
       throw pathError("EISDIR", "unlink", path);
     }
@@ -758,6 +822,11 @@ export function createRuntimeFs(options: {
     const path = resolvePath(pathLike);
     assertWritable(path, "rmdir");
 
+    if (broker != null) {
+      broker.deletePath(path, false, "rmdir", false);
+      return;
+    }
+
     if (!directories.has(path)) {
       if (absent.has(path) || deleted.has(path)) {
         throw notFound(path, "rmdir");
@@ -781,6 +850,11 @@ export function createRuntimeFs(options: {
   function rmSync(pathLike: PathLike, options?: { recursive?: boolean; force?: boolean }): void {
     const path = resolvePath(pathLike);
     assertWritable(path, "rm");
+
+    if (broker != null) {
+      broker.deletePath(path, options?.recursive === true, "rm", options?.force === true);
+      return;
+    }
 
     if (files.has(path)) {
       unlinkSync(path);
@@ -818,6 +892,12 @@ export function createRuntimeFs(options: {
     const from = resolvePath(fromLike);
     const to = resolvePath(toLike);
     assertWritable(to, "rename");
+
+    if (broker != null) {
+      broker.rename(from, to);
+      return;
+    }
+
     const bytes = files.get(from);
 
     if (bytes != null) {
@@ -851,6 +931,12 @@ export function createRuntimeFs(options: {
     const from = resolvePath(fromLike);
     const to = resolvePath(toLike);
     assertWritable(to, "copyfile");
+
+    if (broker != null) {
+      broker.copy(from, to);
+      return;
+    }
+
     const bytes = files.get(from);
 
     if (bytes == null) {
@@ -866,6 +952,14 @@ export function createRuntimeFs(options: {
 
   function realpathSync(pathLike: PathLike): string {
     const path = resolvePath(pathLike);
+
+    if (broker != null) {
+      if (broker.stat(path) == null) {
+        throw notFound(path, "realpath");
+      }
+
+      return path;
+    }
 
     if (!files.has(path) && !directories.has(path)) {
       if (absent.has(path) || deleted.has(path)) {
@@ -885,6 +979,14 @@ export function createRuntimeFs(options: {
       throw pathError("EACCES", "access", path);
     }
 
+    if (broker != null) {
+      if (broker.stat(path) == null) {
+        throw notFound(path, "access");
+      }
+
+      return;
+    }
+
     if (files.has(path) || directories.has(path)) {
       return;
     }
@@ -898,9 +1000,30 @@ export function createRuntimeFs(options: {
 
   function mkdtempSync(prefixLike: PathLike): string {
     const prefix = resolvePath(prefixLike);
+    assertWritable(prefix, "mkdtemp");
+
+    if (broker != null) {
+      for (let attempt = 0; attempt < 16; attempt += 1) {
+        const suffix = Math.random().toString(36).slice(2, 8);
+        const path = `${prefix}${suffix}`;
+
+        try {
+          broker.createDirectory(path, false);
+          return path;
+        } catch (error) {
+          if ((error as { code?: unknown }).code === "EEXIST") {
+            continue;
+          }
+
+          throw error;
+        }
+      }
+
+      throw pathError("EEXIST", "mkdtemp", prefix);
+    }
+
     const suffix = Math.random().toString(36).slice(2, 8);
     const path = `${prefix}${suffix}`;
-    assertWritable(path, "mkdtemp");
 
     ensureDirectory(path);
     overlay.push({ kind: "mkdir", path });
@@ -916,6 +1039,37 @@ export function createRuntimeFs(options: {
 
     if (writing) {
       assertWritable(path, "open");
+    }
+
+    if (broker != null) {
+      const stat = broker.stat(path);
+
+      if (stat != null && (stat.type & DIRECTORY) !== 0) {
+        throw pathError("EISDIR", "open", path);
+      }
+
+      if (stat == null && !writing) {
+        throw notFound(path, "open");
+      }
+
+      const truncating = writing && /w/.test(flag);
+      const content =
+        stat != null && !truncating ? new Uint8Array(broker.readFile(path)) : new Uint8Array(0);
+
+      if (truncating) {
+        broker.writeFile(path, new Uint8Array(0));
+      }
+
+      const descriptor = nextDescriptor++;
+
+      descriptors.set(descriptor, {
+        path,
+        position: appending ? content.length : 0,
+        flags: flag,
+        content,
+      });
+
+      return descriptor;
     }
 
     const exists = files.has(path) || directories.has(path);
@@ -1045,19 +1199,29 @@ export function createRuntimeFs(options: {
       throw new Error("EBADF: bad file descriptor, fstat");
     }
 
+    if (broker != null) {
+      return new RuntimeStats(false, broker.stat(entry.path), entry.content.length);
+    }
+
     return new RuntimeStats(false, stats.get(entry.path), entry.content.length);
   }
 
   function createReadStream(pathLike: PathLike): unknown {
     const path = resolvePath(pathLike);
-    const bytes = files.get(path);
+    let bytes: Uint8Array | undefined;
 
-    if (bytes == null) {
-      if (absent.has(path) || deleted.has(path)) {
-        throw notFound(path, "open");
+    if (broker != null) {
+      bytes = broker.readFile(path);
+    } else {
+      bytes = files.get(path);
+
+      if (bytes == null) {
+        if (absent.has(path) || deleted.has(path)) {
+          throw notFound(path, "open");
+        }
+
+        throw new MissingPathError(path, "read");
       }
-
-      throw new MissingPathError(path, "read");
     }
 
     let offset = 0;
@@ -1130,6 +1294,14 @@ export function createRuntimeFs(options: {
       options?: string | { encoding?: string | null } | null,
     ): Promise<string | Buffer> {
       const path = resolvePath(pathLike);
+
+      if (broker != null) {
+        const bytes = broker.readFile(path);
+        const encoding = encodingOf(options);
+
+        return encoding == null ? toBuffer(bytes) : toBuffer(bytes).toString(encoding);
+      }
+
       const cached = files.get(path);
       const bytes = cached ?? (await reader.readBytes(path));
 
@@ -1155,6 +1327,11 @@ export function createRuntimeFs(options: {
       assertWritable(path, "open");
       const bytes = encodeData(data, encodingOf(options));
 
+      if (broker != null) {
+        broker.writeFile(path, bytes);
+        return;
+      }
+
       discardOverlayFor(path);
       await reader.writeFile(path, bytes);
       learnFile(path, bytes);
@@ -1168,8 +1345,31 @@ export function createRuntimeFs(options: {
     ): Promise<void> {
       const path = resolvePath(pathLike);
       assertWritable(path, "open");
-      const existing = files.get(path) ?? (await reader.readBytes(path));
       const next = encodeData(data, encodingOf(options));
+
+      if (broker != null) {
+        let existing: Uint8Array | undefined;
+
+        try {
+          existing = broker.readFile(path);
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== "ENOENT") {
+            throw error;
+          }
+        }
+
+        const joined = new Uint8Array((existing?.length ?? 0) + next.length);
+
+        if (existing != null) {
+          joined.set(existing);
+        }
+
+        joined.set(next, existing?.length ?? 0);
+        broker.writeFile(path, joined);
+        return;
+      }
+
+      const existing = files.get(path) ?? (await reader.readBytes(path));
 
       const joined = new Uint8Array((existing?.length ?? 0) + next.length);
       if (existing != null) {
@@ -1185,6 +1385,16 @@ export function createRuntimeFs(options: {
 
     async stat(pathLike: PathLike): Promise<RuntimeStats> {
       const path = resolvePath(pathLike);
+
+      if (broker != null) {
+        const stat = broker.stat(path);
+
+        if (stat == null) {
+          throw notFound(path);
+        }
+
+        return new RuntimeStats((stat.type & DIRECTORY) !== 0, stat);
+      }
 
       if (files.has(path) || stats.has(path) || directories.has(path)) {
         return statOf(path);
@@ -1218,6 +1428,10 @@ export function createRuntimeFs(options: {
     ): Promise<string[] | RuntimeDirent[]> {
       const path = resolvePath(pathLike);
 
+      if (broker != null) {
+        return readdirSync(path, options);
+      }
+
       if (!hydratedDirectories.has(path)) {
         const entries = await reader.readDirectory(path);
 
@@ -1243,6 +1457,14 @@ export function createRuntimeFs(options: {
       const path = resolvePath(pathLike);
       assertWritable(path, "mkdir");
 
+      if (broker != null) {
+        broker.createDirectory(
+          path,
+          typeof options === "object" && options?.recursive === true,
+        );
+        return;
+      }
+
       discardOverlayFor(path);
       await reader.createDirectory(path);
       ensureDirectory(path);
@@ -1252,6 +1474,11 @@ export function createRuntimeFs(options: {
     async unlink(pathLike: PathLike): Promise<void> {
       const path = resolvePath(pathLike);
       assertWritable(path, "unlink");
+
+      if (broker != null) {
+        broker.deletePath(path, false, "unlink", false);
+        return;
+      }
 
       discardOverlayFor(path);
       await reader.deletePath(path, false);
@@ -1265,6 +1492,11 @@ export function createRuntimeFs(options: {
       const path = resolvePath(pathLike);
       assertWritable(path, "rmdir");
 
+      if (broker != null) {
+        broker.deletePath(path, false, "rmdir", false);
+        return;
+      }
+
       discardOverlayFor(path);
       await reader.deletePath(path, false);
       removeSubtree(path);
@@ -1277,6 +1509,11 @@ export function createRuntimeFs(options: {
     ): Promise<void> {
       const path = resolvePath(pathLike);
       assertWritable(path, "rm");
+
+      if (broker != null) {
+        broker.deletePath(path, options?.recursive === true, "rm", options?.force === true);
+        return;
+      }
 
       discardOverlayFor(path);
 
@@ -1296,6 +1533,12 @@ export function createRuntimeFs(options: {
       const from = resolvePath(fromLike);
       const to = resolvePath(toLike);
       assertWritable(to, "rename");
+
+      if (broker != null) {
+        broker.rename(from, to);
+        return;
+      }
+
       const cached = files.get(from);
 
       /*
@@ -1322,6 +1565,12 @@ export function createRuntimeFs(options: {
       const from = resolvePath(fromLike);
       const to = resolvePath(toLike);
       assertWritable(to, "copyfile");
+
+      if (broker != null) {
+        broker.copy(from, to);
+        return;
+      }
+
       const cached = files.get(from);
 
       if (cached != null) {
@@ -1351,6 +1600,14 @@ export function createRuntimeFs(options: {
         throw pathError("EACCES", "access", path);
       }
 
+      if (broker != null) {
+        if (broker.stat(path) == null) {
+          throw notFound(path, "access");
+        }
+
+        return;
+      }
+
       if (files.has(path) || directories.has(path)) {
         return;
       }
@@ -1364,6 +1621,14 @@ export function createRuntimeFs(options: {
 
     async realpath(pathLike: PathLike): Promise<string> {
       const path = resolvePath(pathLike);
+
+      if (broker != null) {
+        if (broker.stat(path) == null) {
+          throw notFound(path, "realpath");
+        }
+
+        return path;
+      }
 
       if (files.has(path) || directories.has(path)) {
         return path;
@@ -1380,6 +1645,14 @@ export function createRuntimeFs(options: {
 
     async exists(pathLike: PathLike): Promise<boolean> {
       const path = resolvePath(pathLike);
+
+      if (broker != null) {
+        try {
+          return broker.stat(path) != null;
+        } catch {
+          return false;
+        }
+      }
 
       if (files.has(path) || directories.has(path) || stats.has(path)) {
         return true;
@@ -1595,6 +1868,35 @@ export function createRuntimeFs(options: {
   }
 
   async function flush(): Promise<FlushResult> {
+    if (broker != null) {
+      if (!writable) {
+        broker.drainChanges();
+        return { applied: 0, errors: [], changed: [] };
+      }
+
+      try {
+        const drained = broker.drainChanges();
+        const byPath = new Map<string, "write" | "delete">();
+
+        for (const change of drained) {
+          byPath.set(change.path, change.kind);
+        }
+
+        return {
+          applied: drained.length,
+          errors: [],
+          changed: [...byPath.keys()],
+          changes: [...byPath.entries()].map(([path, kind]) => ({ path, kind })),
+        };
+      } catch (error) {
+        return {
+          applied: 0,
+          errors: [error instanceof Error ? error.message : String(error)],
+          changed: [],
+        };
+      }
+    }
+
     if (!writable) {
       overlay.length = 0;
       changedPaths.clear();

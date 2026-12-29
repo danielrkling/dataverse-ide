@@ -44,6 +44,7 @@ type PtyOptions = {
   output: ShellOutput;
   history?: ShellHistory;
   commands: CustomCommand[];
+  createSession?: () => Promise<ShellSession>;
 };
 
 type SearchState = {
@@ -309,16 +310,20 @@ export class DataverseShellPty implements vscodeType.Pseudoterminal {
     }
 
     try {
-      /*
-       * Load just-bash on first terminal use instead of extension activation.
-       */
-      const { createShellSession } = await import("./shell.js");
+      if (this.options.createSession != null) {
+        this.session = await this.options.createSession();
+      } else {
+        /*
+         * Load just-bash on first terminal use instead of extension activation.
+         */
+        const { createShellSession } = await import("./shell.js");
 
-      this.session = createShellSession({
-        fs: this.options.fs,
-        cwd: "/",
-        commands: this.options.commands,
-      });
+        this.session = createShellSession({
+          fs: this.options.fs,
+          cwd: "/",
+          commands: this.options.commands,
+        });
+      }
 
       if (this.dimensions != null) {
         this.session.setDimensions(this.dimensions.columns, this.dimensions.rows);

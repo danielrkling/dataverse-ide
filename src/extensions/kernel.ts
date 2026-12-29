@@ -57,7 +57,6 @@ export type ExtensionKernelOptions = {
 export type ActivateExtensionsOptions = {
   vscode: typeof vscodeType;
   workspaceRootUri: vscodeType.Uri;
-  workspaceDirectoryHandle?: FileSystemDirectoryHandle;
 };
 
 export type ExtensionActivationStatus = "activated" | "disabled" | "failed" | "timed-out";
@@ -439,7 +438,6 @@ export class ExtensionKernel {
       fullId: extensionId(identity),
       vscode: extensionVscode,
       workspaceRootUri: options.workspaceRootUri,
-      workspaceDirectoryHandle: options.workspaceDirectoryHandle,
       outputChannel,
       secrets: await createSecretStore(definition.id),
       http: createHttpProxy(options.vscode, options.workspaceRootUri),

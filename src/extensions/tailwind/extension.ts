@@ -318,6 +318,7 @@ export default {
     const watchStatus = createWatchStatus(vscode, {
       id: "tailwind",
       label: "tailwind",
+      priority: 700,
       busyLabel: "Building",
       isRunning: () => watchEnabled,
       isBusy: () => lastStatus === "building",

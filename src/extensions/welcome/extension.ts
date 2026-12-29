@@ -73,13 +73,13 @@ const SECTIONS: WelcomeSection[] = [
     title: "Workspace & editing",
     features: [
       {
-        title: "Real local folders",
+        title: "Workspaces with local folder mounts",
         description:
-          "Mount a directory from your machine through the File System Access API. Files are read and written directly, and dirty buffers are saved automatically after one second.",
+          "Every workspace lives in a fast Origin Private File System mirror. Link one or more local folders as mounts; edits write back in the background (default on) and local changes can be pulled manually. Dirty buffers are saved automatically after one second.",
         icon: "folder-opened",
         actions: [
           {
-            label: "Open Local Folder…",
+            label: "New Workspace from Folder…",
             command: "dataverseIde.workspace.openLocalFolder",
             primary: true,
           },
@@ -92,7 +92,7 @@ const SECTIONS: WelcomeSection[] = [
       {
         title: "Browser workspaces",
         description:
-          "No local folder access? Create a persistent workspace in the Origin Private File System (OPFS). Top-level node_modules can be layered in browser storage too.",
+          "Create a persistent OPFS workspace with no local folder, then optionally mount local folders later from the status bar or the Workspace commands.",
         icon: "cloud",
         actions: [
           {

@@ -10,7 +10,10 @@ import { createShellCommands } from "./commands.js";
 import { createWorkspaceShellHistory, type ShellHistory } from "./history.js";
 import { createShellOutput } from "./output.js";
 import { DataverseShellPty } from "./pty.js";
-import { createShellFs, type ShellFs } from "./shellFs.js";
+import type { ShellFs } from "./shellFs.js";
+import { getTerminalCommandContributions } from "./registry.js";
+import { TerminalWorkerClient } from "./workerClient.js";
+import { getActiveMirrorSession } from "../../workspace/mirrorRuntime.js";
 
 const COMMAND_NEW = "dataverseIde.terminal.new";
 const COMMAND_RUN = "dataverseIde.terminal.run";
@@ -28,6 +31,8 @@ const PERMISSION_DESCRIPTIONS: Record<NodePermissionLevel, string> = {
 
 type TerminalResources = {
   fs: ShellFs;
+  client: TerminalWorkerClient;
+  watcher?: vscodeType.Disposable;
   history?: ShellHistory;
   pty: DataverseShellPty;
 };
@@ -122,12 +127,29 @@ export default {
 
     async function createTerminal(): Promise<vscodeType.Terminal> {
       const level = getPermissionLevel(vscode, context.workspaceRootUri);
-      const fs = await createShellFs({
-        vscode,
-        rootUri: context.workspaceRootUri,
+      const session = getActiveMirrorSession();
+
+      if (session == null) {
+        throw new Error("No active workspace is available.");
+      }
+
+      const commandNames = [
+        ...new Set([
+          "open",
+          "code",
+          "node",
+          "npm",
+          "npx",
+          ...getTerminalCommandContributions().map((command) => command.name),
+        ]),
+      ];
+      const client = new TerminalWorkerClient({
+        mirrorRoot: session.mirrorHandle,
         writable: level !== "read-only",
-        directoryHandle: context.workspaceDirectoryHandle,
+        commandNames,
       });
+      const fs = client.fs;
+      let watcher: vscodeType.Disposable | undefined;
 
       try {
         const output = createShellOutput();
@@ -142,25 +164,104 @@ export default {
           output,
           engine: getEngine,
         });
+        const commandMap = new Map(commands.map((command) => [command.name, command]));
+
+        client.setHostCommandHandler(async (name, args, ctx) => {
+          const command = commandMap.get(name) as
+            | {
+                execute?: (
+                  args: string[],
+                  context: unknown,
+                ) => Promise<{
+                  stdout: string;
+                  stderr: string;
+                  exitCode: number;
+                }>;
+                load?: () => Promise<{
+                  execute: (
+                    args: string[],
+                    context: unknown,
+                  ) => Promise<{
+                    stdout: string;
+                    stderr: string;
+                    exitCode: number;
+                  }>;
+                }>;
+              }
+            | undefined;
+
+          if (command == null) {
+            return { stdout: "", stderr: `command not found: ${name}\n`, exitCode: 127 };
+          }
+
+          const executable =
+            typeof command.execute === "function" ? command : await command.load?.();
+
+          if (executable == null || typeof executable.execute !== "function") {
+            return { stdout: "", stderr: `command not found: ${name}\n`, exitCode: 127 };
+          }
+
+          return executable.execute(args, ctx);
+        });
+
+        const workspaceWatcher = vscode.workspace.createFileSystemWatcher("**/*");
+        const pendingAdded: string[] = [];
+        const pendingDeleted: string[] = [];
+        let changeTimer: ReturnType<typeof setTimeout> | undefined;
+        const flushPathChanges = (): void => {
+          changeTimer = undefined;
+
+          if (pendingAdded.length === 0 && pendingDeleted.length === 0) {
+            return;
+          }
+
+          const added = pendingAdded.splice(0);
+          const deleted = pendingDeleted.splice(0);
+
+          client.applyPathChanges({ added, deleted });
+        };
+        const queuePathChange = (uri: vscodeType.Uri, bucket: string[]): void => {
+          const relative = vscode.workspace.asRelativePath(uri, false).replaceAll("\\", "/");
+
+          if (relative.length === 0 || relative.startsWith("..")) {
+            return;
+          }
+
+          bucket.push(relative);
+
+          if (changeTimer == null) {
+            changeTimer = setTimeout(flushPathChanges, 100);
+          }
+        };
+
+        workspaceWatcher.onDidCreate((uri) => queuePathChange(uri, pendingAdded));
+        workspaceWatcher.onDidDelete((uri) => queuePathChange(uri, pendingDeleted));
+        watcher = workspaceWatcher;
+
         const pty = new DataverseShellPty({
           vscode,
           fs,
           output,
           history,
-          commands,
+          commands: [],
+          createSession: async () => {
+            await client.ready;
+            return client.createSession();
+          },
         });
         const terminal = vscode.window.createTerminal({
           name: "Dataverse Shell",
           pty,
         });
-        const entry: TerminalResources = { fs, history, pty };
+        const entry: TerminalResources = { fs, client, watcher, history, pty };
 
         resources.set(terminal, entry);
         allResources.add(entry);
 
         return terminal;
       } catch (error) {
-        fs.dispose();
+        watcher?.dispose();
+        client.dispose();
         throw error;
       }
     }
@@ -174,7 +275,8 @@ export default {
 
       resources.delete(terminal);
       allResources.delete(entry);
-      entry.fs.dispose();
+      entry.watcher?.dispose();
+      entry.client.dispose();
       void entry.history?.flush();
     });
 
@@ -267,7 +369,8 @@ export default {
         closeListener.dispose();
 
         for (const entry of allResources) {
-          entry.fs.dispose();
+          entry.watcher?.dispose();
+          entry.client.dispose();
           void entry.history?.flush();
         }
 

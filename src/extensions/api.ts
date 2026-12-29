@@ -31,12 +31,6 @@ export type ExtensionContext = {
 
   workspaceRootUri: vscodeType.Uri;
 
-  /*
-   * Available for local (File System Access API) workspaces; OPFS
-   * workspaces may expose a different handle type, so this is optional.
-   */
-  workspaceDirectoryHandle?: FileSystemDirectoryHandle;
-
   outputChannel: vscodeType.OutputChannel;
 
   secrets: IdeExtensionSecretStore;

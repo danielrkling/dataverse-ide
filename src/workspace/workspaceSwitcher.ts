@@ -4,16 +4,25 @@ import {
   MenuRegistry,
 } from "@codingame/monaco-vscode-api/vscode/vs/platform/actions/common/actions";
 import { contributeCommandManifest } from "../extensions/api.js";
+import { listRecentWorkspaces } from "./recentWorkspaces.js";
 import {
-  createOpfsWorkspace,
-  listRecentWorkspaces,
-  saveLocalWorkspace,
-  type LocalWorkspaceRecent,
-  type OpfsWorkspaceRecent,
-} from "./recentWorkspaces.js";
-import { ensureWorkspacePermission, rootUri } from "./fsProvider.js";
+  ensureWorkspacePermission,
+  rootUri,
+  workspaceRootUriForName,
+} from "./fsProvider.js";
+import {
+  createBrowserOnlyMirroredWorkspace,
+  createMirroredWorkspace,
+  flushActiveMirroredWorkspace,
+  getActiveMirrorSession,
+  migrateLegacyLocalWorkspace,
+  migrateLegacyOpfsWorkspace,
+} from "./mirrorRuntime.js";
+import { readMirrorExcludeDirs, readMirrorPathMappings } from "./mirroredWorkspaceCommands.js";
 import { saveAllBeforeReload } from "./saveAll.js";
-import { localWorkspaceHash, opfsWorkspaceHash, setWorkspaceHash } from "./workspaceHash.js";
+import { renameFavoriteWorkspace } from "./favorites.js";
+import { migrateWorkspaceData } from "./workspaceRename.js";
+import { mirrorWorkspaceHash, setWorkspaceHash } from "./workspaceHash.js";
 import {
   deleteWorkspaceStateDatabase,
   listWorkspaceStateDatabases,
@@ -24,15 +33,17 @@ import {
 /*
  * In-place workspace switching via URL hash + reload.
  *
- * The hash (#/workspace/…) persists the workspace identity across the
- * reload; main.ts parses it on boot and mounts directly. Local folder
- * handles cannot be serialized, so the hash carries the recents-store
- * record id and main.ts resolves the handle from IndexedDB.
+ * The hash (#/workspace/<id>) persists the workspace identity across the
+ * reload; main.ts resolves the record from IndexedDB and mounts the OPFS
+ * mirror workspace.
  */
 
 const COMMAND_OPEN_LOCAL = "dataverseIde.workspace.openLocalFolder";
 const COMMAND_NEW_BROWSER = "dataverseIde.workspace.newBrowserWorkspace";
+const COMMAND_NEW_MIRRORED = "dataverseIde.workspace.newMirroredWorkspace";
 const COMMAND_CHOOSE_RECENT = "dataverseIde.workspace.chooseRecent";
+const COMMAND_RENAME_WORKSPACE = "dataverseIde.workspace.rename";
+const COMMAND_EXIT_WORKSPACE = "dataverseIde.workspace.exit";
 const COMMAND_CLEAR_STATE = "dataverseIde.workspace.clearState";
 
 async function switchTo(hash: string): Promise<void> {
@@ -44,7 +55,93 @@ async function switchTo(hash: string): Promise<void> {
     return;
   }
 
+  await flushActiveMirroredWorkspace();
+
   setWorkspaceHash(hash);
+
+  window.location.reload();
+}
+
+async function exitWorkspace(): Promise<void> {
+  if (!(await saveAllBeforeReload(vscode))) {
+    return;
+  }
+
+  await flushActiveMirroredWorkspace();
+  setWorkspaceHash(null);
+  window.location.reload();
+}
+
+async function renameActiveWorkspace(): Promise<void> {
+  const session = getActiveMirrorSession();
+
+  if (session == null) {
+    void vscode.window.showInformationMessage("No workspace is open.");
+    return;
+  }
+
+  const currentName = session.record.name;
+  const requestedName = await vscode.window.showInputBox({
+    title: "Rename Workspace",
+    prompt: "New workspace name:",
+    value: currentName,
+    ignoreFocusOut: true,
+    validateInput: (value) => {
+      if (value.trim().length === 0) {
+        return "A workspace name is required.";
+      }
+
+      return undefined;
+    },
+  });
+
+  if (requestedName == null) {
+    return;
+  }
+
+  const nextName = requestedName.trim();
+
+  if (nextName === currentName) {
+    return;
+  }
+
+  const records = await listRecentWorkspaces();
+  const nextRootKey = workspaceRootUriForName(nextName).toString();
+
+  if (
+    records.some(
+      (record) =>
+        record.id !== session.record.id &&
+        (record.name.trim().toLowerCase() === nextName.toLowerCase() ||
+          (record.kind === "mirror" &&
+            workspaceRootUriForName(record.name).toString() === nextRootKey)),
+    )
+  ) {
+    void vscode.window.showErrorMessage(`A workspace named "${nextName}" already exists.`);
+    return;
+  }
+
+  if (!(await saveAllBeforeReload(vscode))) {
+    return;
+  }
+
+  await flushActiveMirroredWorkspace();
+
+  const oldRootUri = rootUri.toString();
+  const newRootUri = workspaceRootUriForName(nextName).toString();
+
+  try {
+    await session.engine.renameWorkspace(nextName);
+    await migrateWorkspaceData(oldRootUri, newRootUri);
+    renameFavoriteWorkspace(session.record.id, nextName);
+  } catch (error) {
+    void vscode.window.showErrorMessage(
+      `Could not rename the workspace: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return;
+  }
 
   window.location.reload();
 }
@@ -57,24 +154,98 @@ async function runEnsureWorkspacePermission(handle: FileSystemDirectoryHandle): 
   }
 }
 
+async function createMirrorFromFolderCommand(): Promise<void> {
+  let directoryHandle: FileSystemDirectoryHandle;
+
+  try {
+    directoryHandle = await window.showDirectoryPicker({
+      id: "dataverse-ide-mirrored-workspace",
+      mode: "readwrite",
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      return;
+    }
+
+    throw error;
+  }
+
+  if (!(await runEnsureWorkspacePermission(directoryHandle))) {
+    void vscode.window.showErrorMessage(
+      "Read/write permission was not granted for the selected folder.",
+    );
+    return;
+  }
+
+  const requestedName = await vscode.window.showInputBox({
+    title: "New Workspace",
+    prompt: "Name for the workspace:",
+    value: directoryHandle.name,
+    ignoreFocusOut: true,
+  });
+
+  if (requestedName == null || requestedName.trim().length === 0) {
+    return;
+  }
+
+  try {
+    await flushActiveMirroredWorkspace();
+    const session = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Creating workspace…",
+        cancellable: false,
+      },
+      (progress) =>
+        createMirroredWorkspace({
+          name: requestedName.trim(),
+          folderHandle: directoryHandle,
+          excludeDirs: readMirrorExcludeDirs(vscode),
+          pathMappings: readMirrorPathMappings(vscode),
+          onProgress: (message) => progress.report({ message }),
+        }),
+    );
+
+    await switchTo(mirrorWorkspaceHash(session.record.id));
+  } catch (error) {
+    void vscode.window.showErrorMessage(
+      `Could not create the workspace: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
 export async function ensureWorkspaceSwitcher(): Promise<void> {
   await contributeCommandManifest({
     id: "workspace-switcher",
     displayName: "Dataverse IDE Workspace Switcher",
     description:
-      "Switch the IDE workspace folder or browser workspace. The choice is carried in the URL hash across a page reload.",
+      "Create and switch IDE workspaces. The choice is carried in the URL hash across a page reload.",
     commands: [
       {
         command: COMMAND_OPEN_LOCAL,
-        title: "Dataverse IDE: Open Local Folder…",
+        title: "Dataverse IDE: New Workspace from Folder…",
       },
       {
         command: COMMAND_NEW_BROWSER,
         title: "Dataverse IDE: New Browser Workspace…",
       },
       {
+        command: COMMAND_NEW_MIRRORED,
+        title: "Dataverse IDE: New Workspace…",
+      },
+      {
         command: COMMAND_CHOOSE_RECENT,
         title: "Dataverse IDE: Choose Recent Workspace…",
+      },
+      {
+        command: COMMAND_RENAME_WORKSPACE,
+        title: "Dataverse IDE: Rename Workspace…",
+      },
+      {
+        command: COMMAND_EXIT_WORKSPACE,
+        title: "Dataverse IDE: Exit Workspace",
       },
       {
         command: COMMAND_CLEAR_STATE,
@@ -83,23 +254,8 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
     ],
   });
 
-  vscode.commands.registerCommand(COMMAND_OPEN_LOCAL, async () => {
-    const directoryHandle = await window.showDirectoryPicker({
-      id: "dataverse-ide-workspace",
-      mode: "readwrite",
-    });
-
-    if (!(await runEnsureWorkspacePermission(directoryHandle))) {
-      void vscode.window.showErrorMessage(
-        "Read/write permission was not granted for the selected folder.",
-      );
-      return;
-    }
-
-    const saved = await saveLocalWorkspace(directoryHandle);
-
-    await switchTo(localWorkspaceHash(saved.id));
-  });
+  vscode.commands.registerCommand(COMMAND_OPEN_LOCAL, () => createMirrorFromFolderCommand());
+  vscode.commands.registerCommand(COMMAND_NEW_MIRRORED, () => createMirrorFromFolderCommand());
 
   vscode.commands.registerCommand(COMMAND_NEW_BROWSER, async () => {
     const requestedName = await vscode.window.showInputBox({
@@ -112,10 +268,14 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
     }
 
     try {
-      const { record: created } = await createOpfsWorkspace(requestedName.trim());
+      await flushActiveMirroredWorkspace();
+      const session = await createBrowserOnlyMirroredWorkspace({
+        name: requestedName.trim(),
+        excludeDirs: readMirrorExcludeDirs(vscode),
+        pathMappings: readMirrorPathMappings(vscode),
+      });
 
-      await switchTo(opfsWorkspaceHash(created.opfsDirectoryName));
-      return;
+      await switchTo(mirrorWorkspaceHash(session.record.id));
     } catch (error) {
       void vscode.window.showErrorMessage(
         `Could not create the browser workspace: ${
@@ -134,8 +294,22 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
     }
 
     const picks = records.map((record) => ({
-      label: record.kind === "local" ? `$(folder) ${record.name}` : `$(cloud) ${record.name}`,
-      description: record.kind === "local" ? "Local folder" : "Browser workspace (OPFS)",
+      label:
+        record.kind === "local"
+          ? `$(folder) ${record.name}`
+          : record.kind === "mirror"
+            ? record.mounts.length === 0
+              ? `$(cloud) ${record.name}`
+              : `$(mirror) ${record.name}`
+            : `$(cloud) ${record.name}`,
+      description:
+        record.kind === "local"
+          ? "Local folder · converts on open"
+          : record.kind === "mirror"
+            ? record.mounts.length === 0
+              ? "Browser workspace (OPFS)"
+              : "Workspace (OPFS)"
+            : "Browser workspace · converts on open",
       record,
     }));
 
@@ -149,22 +323,58 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
 
     const record = choice.record;
 
-    if (record.kind === "opfs") {
-      await switchTo(opfsWorkspaceHash((record as OpfsWorkspaceRecent).opfsDirectoryName));
-      return;
+    try {
+      await flushActiveMirroredWorkspace();
+
+      if (record.kind === "mirror") {
+        await switchTo(mirrorWorkspaceHash(record.id));
+        return;
+      }
+
+      if (record.kind === "local") {
+        await runEnsureWorkspacePermission(record.handle);
+        const session = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Converting "${record.name}" to a workspace…`,
+            cancellable: false,
+          },
+          (progress) =>
+            migrateLegacyLocalWorkspace(record, {
+              excludeDirs: readMirrorExcludeDirs(vscode),
+              pathMappings: readMirrorPathMappings(vscode),
+              onProgress: (message) => progress.report({ message }),
+            }),
+        );
+
+        await switchTo(mirrorWorkspaceHash(session.record.id));
+        return;
+      }
+
+      const session = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Converting browser workspace "${record.name}"…`,
+          cancellable: false,
+        },
+        (progress) =>
+          migrateLegacyOpfsWorkspace(record, {
+            excludeDirs: readMirrorExcludeDirs(vscode),
+            pathMappings: readMirrorPathMappings(vscode),
+            onProgress: (message) => progress.report({ message }),
+          }),
+      );
+
+      await switchTo(mirrorWorkspaceHash(session.record.id));
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `Could not open the workspace: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-
-    const local = record as LocalWorkspaceRecent;
-
-    /*
-     * Best-effort re-grant while we are inside the user gesture; if the
-     * grant is not restored here, main.ts will surface the picker again
-     * after the reload.
-     */
-    await runEnsureWorkspacePermission(local.handle);
-
-    await switchTo(localWorkspaceHash(local.id));
   });
+
+  vscode.commands.registerCommand(COMMAND_RENAME_WORKSPACE, () => renameActiveWorkspace());
+  vscode.commands.registerCommand(COMMAND_EXIT_WORKSPACE, () => exitWorkspace());
 
   vscode.commands.registerCommand(COMMAND_CLEAR_STATE, async () => {
     try {
@@ -172,7 +382,11 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
       const current = workspaceStateDatabaseName(rootUri);
       const known = new Set([
         current,
-        ...records.map((record) => workspaceStateDatabaseNameForFolderName(record.name)),
+        ...records.map((record) =>
+          record.kind === "mirror"
+            ? workspaceStateDatabaseName(workspaceRootUriForName(record.name))
+            : workspaceStateDatabaseNameForFolderName(record.name),
+        ),
       ]);
 
       const databases = await listWorkspaceStateDatabases();
@@ -264,8 +478,7 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
    * `menubar/fileMenu` manifest contribution point (`menusExtensionPoint`
    * only accepts specific menubar slots like home/edit-copy/share), so the
    * items are appended to MenuId.MenubarFileMenu directly via the
-   * MenuRegistry API. Shorter titles read better in the menu; the
-   * 'Dataverse IDE:' prefixed palette titles still come from the manifest.
+   * MenuRegistry API.
    */
   const fileMenuEntries: { command: string; title: string; order: number }[] = [
     {
@@ -275,7 +488,7 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
     },
     {
       command: COMMAND_OPEN_LOCAL,
-      title: "Open Workspace Folder…",
+      title: "New Workspace from Folder…",
       order: 1,
     },
     {
@@ -284,9 +497,19 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
       order: 2,
     },
     {
+      command: COMMAND_RENAME_WORKSPACE,
+      title: "Rename Workspace…",
+      order: 3,
+    },
+    {
       command: COMMAND_CLEAR_STATE,
       title: "Clear Workspace State…",
-      order: 3,
+      order: 4,
+    },
+    {
+      command: COMMAND_EXIT_WORKSPACE,
+      title: "Exit Workspace",
+      order: 5,
     },
   ];
 
@@ -305,5 +528,6 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
 export {
   COMMAND_OPEN_LOCAL as WORKSPACE_COMMAND_OPEN_LOCAL,
   COMMAND_NEW_BROWSER as WORKSPACE_COMMAND_NEW_BROWSER,
+  COMMAND_NEW_MIRRORED as WORKSPACE_COMMAND_NEW_MIRRORED,
   COMMAND_CHOOSE_RECENT as WORKSPACE_COMMAND_CHOOSE_RECENT,
 };

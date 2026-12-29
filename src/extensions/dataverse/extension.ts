@@ -665,6 +665,7 @@ export async function installDataverseUploadExtension(
   const watchStatus = createWatchStatus(vscode, {
     id: "dataverse",
     label: "dataverse",
+    priority: 900,
     busyLabel: () => (publishInProgress || manualPublishInProgress ? "Publishing…" : "Uploading…"),
     isRunning: () => fileWatcher != null,
     isBusy: () => watchUploadInProgress || publishInProgress || manualPublishInProgress,
@@ -2834,14 +2835,6 @@ export default {
 
   async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
     const vscodeBottom: typeof vscodeTypeBottom = context.vscode;
-
-    const handle = context.workspaceDirectoryHandle;
-
-    if (handle == null) {
-      throw new Error(
-        "The dataverse extension currently requires a local workspace directory handle.",
-      );
-    }
 
     await contributeExtensionManifest({
       id: "dataverse",

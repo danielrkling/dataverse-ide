@@ -220,6 +220,7 @@ export default {
     const watchStatus = createWatchStatus(vscode, {
       id: "html",
       label: "html",
+      priority: 600,
       busyLabel: "Bundling",
       isRunning: () => watchEnabled,
       isBusy: () => lastStatus === "bundling",

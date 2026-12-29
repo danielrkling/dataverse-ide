@@ -31,6 +31,7 @@ import {
   normalizePath,
   type WorkspaceFs,
 } from "../node-runtime/workspace.js";
+import { createVscodeHandle } from "../../workspace/vscodeHandle.js";
 
 /*
  * just-bash's index does not re-export these option/dirent types, but they
@@ -219,8 +220,8 @@ export type ShellFsOptions = {
   listWorkspacePaths?: () => Promise<string[]>;
   /** Skip the filesystem watcher (used by tests). */
   watch?: boolean;
-  /** Direct workspace handle, used as a root-listing fallback when available. */
-  directoryHandle?: FileSystemDirectoryHandle;
+  /** Optional root-listing fallback (used by the worker without a vscode API). */
+  rootListing?: () => Promise<string[]>;
 };
 
 export type ShellFs = IFileSystem & {
@@ -229,6 +230,8 @@ export type ShellFs = IFileSystem & {
   ready: () => Promise<void>;
   /** Re-scan the workspace path index (for example after npm install). */
   refreshIndex: () => Promise<void>;
+  /** Incremental index update for external workspace file changes. */
+  applyPathChanges?: (changes: { added: string[]; deleted: string[] }) => void;
   dispose: () => void;
   /**
    * just-bash duck-types this optional method to write `/bin/<command>`
@@ -623,14 +626,26 @@ export async function createShellFs(options: ShellFsOptions): Promise<ShellFs> {
         const names = new Set((await workspace.readDirectory(""))?.map(([name]) => name) ?? []);
 
         if (names.size === 0) {
-          if (options.directoryHandle != null) {
-            try {
-              for await (const child of options.directoryHandle.values()) {
-                names.add(child.name);
+          try {
+            let listed: string[];
+
+            if (options.rootListing != null) {
+              listed = await options.rootListing();
+            } else {
+              const rootName = rootUri.path.split("/").filter(Boolean).pop() ?? "workspace";
+              const handle = createVscodeHandle(vscode, rootUri, rootName);
+              listed = [];
+
+              for await (const child of handle.values()) {
+                listed.push(child.name);
               }
-            } catch {
-              /* Fall through to the path index. */
             }
+
+            for (const name of listed) {
+              names.add(name);
+            }
+          } catch {
+            /* Fall through to the path index. */
           }
 
           for (const name of await namesFromWorkspace("/")) {
@@ -855,6 +870,25 @@ export async function createShellFs(options: ShellFsOptions): Promise<ShellFs> {
 
     async refreshIndex(): Promise<void> {
       await refreshIndex();
+    },
+
+    applyPathChanges(changes: { added: string[]; deleted: string[] }): void {
+      for (const path of changes.deleted) {
+        const normalized = normalizePath(path);
+
+        if (normalized.length > 0) {
+          removePath(paths, `/ ${normalized}`);
+          removePath(paths, `/${normalized}`);
+        }
+      }
+
+      for (const path of changes.added) {
+        const normalized = normalizePath(path);
+
+        if (normalized.length > 0) {
+          addPath(paths, `/${normalized}`);
+        }
+      }
     },
 
     writeFileSync(path: string, content: string | Uint8Array): void {

@@ -56,11 +56,11 @@ import { registerConfigJsonSchemas } from "./extensions/shared/configJsonSchemas
 import { registerTailwindCssData } from "./extensions/tailwind/cssData.js";
 import { CommandsRegistry } from "@codingame/monaco-vscode-api/vscode/vs/platform/commands/common/commands";
 
-import { workspaceDirectoryHandle } from "./workspace/fsProvider.js";
 import { createSecretStorageProvider } from "./util/secretStorage.js";
 
-import { ensureOverlayDirsSetting } from "./workspace/opfsOverlay.js";
 import { ensureWorkspaceSwitcher } from "./workspace/workspaceSwitcher.js";
+import { ensureMirroredWorkspaceSupport } from "./workspace/mirroredWorkspaceCommands.js";
+import { ensurePwaInstallSupport } from "./workspace/pwaInstall.js";
 import { getModuleWorkerBlobUrl } from "./util/moduleWorker.js";
 
 const workerUrls: Record<string, string> = {
@@ -563,20 +563,25 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
   const extensionManageGuard = registerExtensionManageGuard();
 
   /*
-   * Contribute dataverseIde.overlayDirs (which top-level workspace
-   * directories are persisted in OPFS, default ['node_modules']).
-   */
-  await ensureOverlayDirsSetting();
-
-  /*
    * Workspace switching commands (hash + reload flow; see workspaceHash.ts).
    */
   await ensureWorkspaceSwitcher();
 
+  /*
+   * Mirrored workspace pull/push commands, background write-back setting and
+   * status bar item.
+   */
+  const mirroredWorkspaceDisposable = await ensureMirroredWorkspaceSupport(vscode);
+
+  /*
+   * PWA install command (uses the browser's deferred beforeinstallprompt
+   * event when available; can be used to install fresh shortcuts).
+   */
+  const pwaInstallDisposable = await ensurePwaInstallSupport();
+
   const extensionsDisposable = await activateExtensions({
     vscode,
     workspaceRootUri: rootUri,
-    workspaceDirectoryHandle,
   });
 
   window.addEventListener(
@@ -585,6 +590,8 @@ export async function startWorkbench(container: HTMLElement): Promise<void> {
       configSchemasDisposable.dispose();
       tailwindCssDataDisposable.dispose();
       extensionManageGuard.dispose();
+      mirroredWorkspaceDisposable.dispose();
+      pwaInstallDisposable.dispose();
       extensionsDisposable.dispose();
     },
     { once: true },

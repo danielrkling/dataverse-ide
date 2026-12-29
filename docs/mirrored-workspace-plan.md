@@ -1,6 +1,25 @@
 # Plan: mirrored workspace (OPFS workspace + manual sync + folder mounts)
 
-Status: proposal. A **new workspace kind** alongside the existing local-folder workspace.
+Status: **mirror-only** now implemented. All workspaces are OPFS mirror workspaces; legacy local-folder and browser-OPFS records are migrated on open (see "Implemented so far" below).
+
+### Implemented so far
+
+- **Single workspace kind `mirror`** (`mirror:<uuid>`), backed by an OPFS mirror directory and a `MirrorWorkspaceFileSystemProvider`; `workspaceDirectoryHandle` points at the mirror so Git and other extensions work on the working tree.
+- Legacy workspace code removed: `opfsOverlay.ts` (OPFS overlay provider) and `workspaceFileSystemProvider.ts` (prefix router) are gone; local/OPFS recent creation helpers and hashes are legacy-read-only for migration.
+- **Migration path**:
+  - Legacy `local` recents / hashes: opening migrates by creating a mirror workspace with the folder mounted at `/`, importing source files, recording `migratedFrom: "local:<id>"`, removing the legacy recent record, and deleting the legacy `local:<folder>` OPFS overlay. `node_modules` is never copied; if `package.json` declares dependencies, the IDE shows a one-time prompt to run `npm install`.
+  - Legacy `opfs` recents / hashes: opening migrates by copying the old OPFS workspace tree into a new mirror workspace (skipping `node_modules` directories and its `opfs:<name>` overlay), recording `migratedFrom: "opfs:<name>"`, cleaning up the old OPFS directories, removing the legacy record, and showing the same dependency reinstall prompt when needed.
+  - Migrations are idempotent via `migratedFrom`; legacy records remain visible in recents until opened.
+- **Browser-only workspaces**: `New Browser Workspace…` creates an empty mirror workspace with zero mounts; `Mirrored Workspace: Add Local Folder…` can attach local folders later.
+- Initial import on creation + one or more local folder mounts attached at virtual paths, including nested mounts (`/.git` under `/`). `Mirrored Workspace: Add Local Folder…` adds further mounts.
+- Explicit commands: `Mirrored Workspace: Pull from Local Folders` and `Mirrored Workspace: Push to Local Folders`.
+- Optional background write-back (`dataverseIde.mirroredWorkspace.backgroundWriteBack`, **default true**): debounced push-only write-back after mirror mutations; local-folder external changes are conflict-checked before overwriting. Pending writes are flushed before workspace switches.
+- Status bar indicator: synced / N unsynced files / N conflicts / syncing / sync issue, with click actions.
+- Per-file conflicts are recorded instead of overwriting, and `Mirrored Workspace: Resolve Conflicts…` lets the user keep the mirror or local version.
+- `dataverseIde.mirroredWorkspace.excludeDirs` (default `["node_modules"]`) controls mirror-only dirs that are never synced; applied live.
+- `Mirrored Workspace: Replace Linked Folder…` and `Remove Linked Folder…` (keep files as detached workspace-only paths, or delete them); adding/replacing a mount imports it authoritatively for its virtual prefix.
+- Git in mirrored workspaces uses a normal `.git` directory in OPFS and writes through the workspace provider (journaled, background-synced, change events fired), with blocked-name remapping disabled. The mirror sync engine maps mirror `.git/...` ↔ local `_git/...` (legacy local `.git` is read as a fallback but writes always target `_git`).
+- First-slice limitations: empty directories are not synced; no background local-change scanning (pull remains explicit); `.git` conflicts are not mergeable (resolve per-file); direct raw-handle writes need to be converted to the provider path (Git/GitLab are converted; terminal directory-handle fallback is read-only).
 
 Core idea:
 
@@ -83,7 +102,7 @@ Flow:
 
 Optional later: "Convert local workspace to mirrored workspace" (import current folder into a mirror, keep original folder as the mount).
 
-Switch flow: URL hash becomes `#/workspace/mirror/<id>` and `workspaceHash.ts` / splash recent list gain the third target kind.
+Switch flow: URL hash becomes `#/workspace/<id>` (legacy `#/workspace/mirror/<id>`, `#/workspace/local/<id>`, and `#/workspace/opfs/<name>` URLs remain parseable) and `workspaceHash.ts` / splash recent list gain the third target kind.
 
 ---
 

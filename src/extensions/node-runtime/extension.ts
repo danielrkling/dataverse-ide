@@ -7,6 +7,7 @@ import type { ExtensionContext, IdeExtension } from "../api.js";
 import { createDirectNodeEngine } from "./engine.js";
 import type { RuntimeIssue } from "./errorInfo.js";
 import { DEFAULT_NODE_FS_CACHE, getNodeFsCacheMode, NODE_FS_CACHE_MODES } from "./fsCache.js";
+import { DEFAULT_NODE_FS_MODE, getNodeFsMode, NODE_FS_MODES } from "./fsMode.js";
 import {
   DEFAULT_NODE_PERMISSION_LEVEL,
   getDefaultNodePermissionLevel,
@@ -284,6 +285,19 @@ export default {
             scope: "window",
             description:
               "Synchronous fs cache strategy. Eager loading avoids retry restarts for scripts that read many files, at the cost of startup time and memory.",
+          },
+          "dataverseIde.nodeRuntime.fsMode": {
+            type: "string",
+            enum: [...NODE_FS_MODES],
+            enumDescriptions: [
+              "Use the SharedArrayBuffer filesystem broker when the page is cross-origin isolated; otherwise use hydrate/retry.",
+              "Prefer the SharedArrayBuffer filesystem broker for true synchronous fs access (falls back if unavailable).",
+              "Always use the hydrate/retry cache backend from fsCache.",
+            ],
+            default: DEFAULT_NODE_FS_MODE,
+            scope: "window",
+            description:
+              "Filesystem backend for synchronous Node fs calls. Broker mode requires cross-origin isolation (SharedArrayBuffer) and SyncAccessHandle.",
           },
           "dataverseIde.nodeRuntime.codeLens": {
             type: "string",
@@ -589,6 +603,7 @@ export default {
               level,
               signal: controller.signal,
               fsCache: getNodeFsCacheMode(vscode, context.workspaceRootUri),
+              fsMode: getNodeFsMode(vscode, context.workspaceRootUri),
               onIssue: (issue) => issues.push(issue),
             });
 

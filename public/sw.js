@@ -1,4 +1,4 @@
-const CACHE_NAME = "dataverse-ide-runtime-v4";
+const CACHE_NAME = "dataverse-ide-runtime-v5";
 
 const scopeUrl = new URL(self.registration.scope);
 const indexUrl = new URL("./index.html", scopeUrl).href;
@@ -16,6 +16,35 @@ function withIsolationHeaders(response) {
 
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  /*
+   * Embedded Dataverse iframes may not inherit cross-origin isolation from
+   * their ancestor. Chromium honors Document-Isolation-Policy for the iframe
+   * document (and its workers) so the Node fs broker's SharedArrayBuffer is
+   * available there too; browsers that do not know the header ignore it.
+   */
+  headers.set("Document-Isolation-Policy", "isolate-and-credentialless");
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/*
+ * Cross-origin isolation (COEP: require-corp) is synthesized on navigations
+ * by this worker. Subresources loaded by an isolated document - notably
+ * module workers such as mirror-sync, git, npm, terminal and node - must
+ * carry a Cross-Origin-Resource-Policy header so Chromium does not reject
+ * them with ERR_BLOCKED_BY_RESPONSE. Dataverse does not send this header, so
+ * add it while serving same-origin app resources.
+ */
+function withResourceHeaders(response) {
+  const headers = new Headers(response.headers);
+
+  if (!headers.has("Cross-Origin-Resource-Policy")) {
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  }
 
   return new Response(response.body, {
     status: response.status,
@@ -63,9 +92,11 @@ async function networkFirstResource(request) {
       await cache.put(request, response.clone());
     }
 
-    return response;
+    return withResourceHeaders(response);
   } catch {
-    return (await cache.match(request)) ?? Response.error();
+    const cachedResponse = await cache.match(request);
+
+    return cachedResponse != null ? withResourceHeaders(cachedResponse) : Response.error();
   }
 }
 
@@ -126,13 +157,13 @@ async function staleWhileRevalidate(request, event) {
   event.waitUntil(networkUpdate);
 
   if (cachedResponse != null) {
-    return cachedResponse;
+    return withResourceHeaders(cachedResponse);
   }
 
   const networkResponse = await networkUpdate;
 
   if (networkResponse != null) {
-    return networkResponse;
+    return withResourceHeaders(networkResponse);
   }
 
   return new Response("Resource unavailable.", {

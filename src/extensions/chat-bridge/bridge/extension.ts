@@ -16,6 +16,7 @@ import {
 } from "../patch/prompt.js";
 
 import type { ExtensionContext, IdeExtension } from "../../api.js";
+import { createVscodeHandle } from "../../../workspace/vscodeHandle.js";
 
 /*
  * Chat bridge: the clipboard loop for an external chat.
@@ -265,10 +266,11 @@ export default {
       deferredPatch = false,
     ): Promise<void> {
       const parsed = parseContextRequests(text);
+      const rootName = workspaceRootUri.path.split("/").filter(Boolean).pop() ?? "workspace";
       const configuration = readConfiguration(
         vscode,
         workspaceRootUri,
-        context.workspaceDirectoryHandle,
+        createVscodeHandle(vscode, workspaceRootUri, rootName),
       );
 
       for (const warning of parsed.warnings) {

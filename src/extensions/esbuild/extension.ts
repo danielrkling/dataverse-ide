@@ -394,6 +394,7 @@ export default {
     const watchStatus = createWatchStatus(vscode, {
       id: "esbuild",
       label: "esbuild",
+      priority: 800,
       busyLabel: "Building",
       isRunning: () => watchEnabled,
       isBusy: () => lastStatus === "building",

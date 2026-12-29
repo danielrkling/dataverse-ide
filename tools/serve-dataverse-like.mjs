@@ -184,6 +184,7 @@ function setCommonHeaders(response) {
   if (isolate) {
     response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
     response.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
+    response.setHeader("Document-Isolation-Policy", "isolate-and-credentialless");
     response.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   }
 }

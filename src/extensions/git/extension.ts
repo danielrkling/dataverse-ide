@@ -10,7 +10,7 @@ import {
   addRemote,
   applyStash,
   cloneRepository,
-  configureGitHttpClient,
+  configureGitProxyUrl,
   configureGitMetadataDirectoryName,
   createBranch,
   createCommit,
@@ -66,7 +66,6 @@ import {
 } from "./credentials.js";
 import { registerGitTerminalCommands } from "./terminal.js";
 
-import { createProxyHttp } from "../proxy/http.js";
 import { isProxyConfigured, readProxySettings } from "../proxy/settings.js";
 
 import { detectLineDiff, selectiveMerge, splitLines } from "./lineMerge.js";
@@ -983,17 +982,14 @@ export async function installDataverseGitExtension(
   const vscode = await getApi();
 
   function configureMetadataDirectory(): void {
-    const config = vscode.workspace.getConfiguration("dataverseIde.git", rootUri);
-
-    configureGitMetadataDirectoryName(config.get<string>("metadataDirectoryName", ".git"));
+    // All workspaces are OPFS mirrors now: keep the standard .git layout.
+    configureGitMetadataDirectoryName(".git");
   }
 
   function configureProxy(): void {
     const { proxyUrl, useForGit } = readProxySettings(vscode, rootUri);
 
-    configureGitHttpClient(
-      useForGit && isProxyConfigured(proxyUrl) ? createProxyHttp(proxyUrl) : undefined,
-    );
+    configureGitProxyUrl(useForGit && isProxyConfigured(proxyUrl) ? proxyUrl : undefined);
   }
 
   configureMetadataDirectory();
@@ -3896,7 +3892,7 @@ export async function installDataverseGitExtension(
       saveListener.dispose();
       autoFetchConfigListener.dispose();
 
-      configureGitHttpClient(undefined);
+      configureGitProxyUrl(undefined);
       fileDecorationProvider.dispose();
       historyContentProvider.dispose();
       showFileHistoryCommand.dispose();
@@ -3954,6 +3950,7 @@ export async function installDataverseGitExtension(
 
 import type { ExtensionContext, IdeExtension } from "../api.js";
 import type { GitCredentialStore } from "./credentials.js";
+import { createVscodeHandle } from "../../workspace/vscodeHandle.js";
 
 /*
  * Registry adapter: the original install function is preserved for direct
@@ -3963,23 +3960,15 @@ export default {
   id: "git",
 
   async activate(context: ExtensionContext): Promise<vscodeType.Disposable | void> {
-    /*
-     * The README explains that Git needs a local folder, so keep it available
-     * in the Extensions view even when activation stops in an OPFS workspace.
-     */
-    const handle = context.workspaceDirectoryHandle;
-
-    if (handle == null) {
-      throw new Error("The git extension requires a local workspace directory handle.");
-    }
-
     const credentialStore: GitCredentialStore = {
       get: (key) => context.secrets.get(key),
       set: (key, value) => context.secrets.set(key, value),
       remove: (key) => context.secrets.remove(key),
     };
 
-    const controller = await installDataverseGitExtension(handle, context.workspaceRootUri, {
+    const rootName = context.workspaceRootUri.path.split("/").filter(Boolean).pop() ?? "workspace";
+    const gitHandle = createVscodeHandle(context.vscode, context.workspaceRootUri, rootName);
+    const controller = await installDataverseGitExtension(gitHandle, context.workspaceRootUri, {
       credentialStore,
       metadataStore: {
         get: (key) => context.secrets.get(key),

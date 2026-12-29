@@ -36,22 +36,47 @@ import "@codingame/monaco-vscode-media-preview-default-extension";
 
 import "./style.css";
 
-import { ensureWorkspacePermission, openWorkspaceDirectory } from "./workspace/fsProvider.js";
+import {
+  ensureWorkspacePermission,
+  openMirroredWorkspace as mountMirroredWorkspace,
+} from "./workspace/fsProvider.js";
 
 import {
-  createOpfsWorkspace,
+  getMirroredWorkspace,
   listRecentWorkspaces,
-  openOpfsWorkspace,
   removeRecentWorkspace,
-  saveLocalWorkspace,
-  saveOpfsWorkspace,
   supportsOpfs,
+  type LocalWorkspaceRecent,
   type OpfsWorkspaceRecent,
   type RecentWorkspace,
 } from "./workspace/recentWorkspaces.js";
 
-import { parseWorkspaceHash, setWorkspaceTarget } from "./workspace/workspaceHash.js";
+import {
+  createBrowserOnlyMirroredWorkspace,
+  createMirroredWorkspace,
+  deleteMirroredWorkspaceStorage,
+  migrateLegacyLocalWorkspace,
+  migrateLegacyOpfsWorkspace,
+  openMirroredWorkspace as openMirrorSession,
+  type MirrorSession,
+} from "./workspace/mirrorRuntime.js";
 
+import {
+  localWorkspaceHash,
+  mirrorWorkspaceHash,
+  opfsWorkspaceHash,
+  parseWorkspaceHash,
+  setWorkspaceHash,
+  setWorkspaceTarget,
+} from "./workspace/workspaceHash.js";
+import {
+  addFavoriteWorkspace,
+  listFavoriteWorkspaces,
+  removeFavoriteWorkspace,
+} from "./workspace/favorites.js";
+import { consumeDependenciesNotMigrated } from "./workspace/migrationNotice.js";
+
+import * as vscode from "vscode";
 import { startWorkbench } from "./workbench.js";
 
 const splash = document.getElementById("splash")!;
@@ -88,56 +113,63 @@ function formatOpenedAt(timestamp: string): string {
 }
 
 function setButtonsDisabled(disabled: boolean): void {
-  chooseFolderButton.disabled = disabled;
+  chooseFolderButton.disabled = disabled || !supportsOpfs();
   newOpfsWorkspaceButton.disabled = disabled || !supportsOpfs();
   refreshRecentWorkspacesButton.disabled = disabled;
 }
 
-async function bootLocalWorkspace(directoryHandle: FileSystemDirectoryHandle): Promise<void> {
-  setButtonsDisabled(true);
-  setStatus("Verifying folder permission…");
-
-  const permitted = await ensureWorkspacePermission(directoryHandle);
-
-  if (!permitted) {
-    setButtonsDisabled(false);
-
-    setStatus("Read/write permission was not granted for the selected folder.");
-
-    return;
-  }
-
-  setStatus("Saving recent workspace…");
-
-  const saved = await saveLocalWorkspace(directoryHandle);
-
-  setStatus("Mounting workspace…");
-
-  setWorkspaceTarget({ kind: "local", id: saved.id });
-
-  await openWorkspaceDirectory(directoryHandle);
-
+async function bootMirroredWorkspaceSession(session: MirrorSession): Promise<void> {
+  setWorkspaceTarget({ kind: "mirror", id: session.record.id });
+  setStatus(
+    session.record.mounts.length === 0 ? "Mounting browser workspace…" : "Mounting workspace…",
+  );
+  await mountMirroredWorkspace(session);
   splash.remove();
   container.hidden = false;
-
   await startWorkbench(container);
+
+  if (consumeDependenciesNotMigrated(session.record.id)) {
+    void vscode.window
+      .showInformationMessage(
+        "Dependencies were not migrated to this workspace. Run npm install to restore node_modules.",
+        "Install Dependencies",
+      )
+      .then((choice) => {
+        if (choice === "Install Dependencies") {
+          void Promise.resolve(vscode.commands.executeCommand("dataverseIde.npm.installAll")).catch(
+            () => {},
+          );
+        }
+      });
+  }
 }
 
-async function bootOpfsWorkspace(
-  directoryHandle: FileSystemDirectoryHandle,
-  name: string,
-): Promise<void> {
+async function openWorkspaceRecord(record: RecentWorkspace): Promise<void> {
   setButtonsDisabled(true);
-  setStatus("Mounting browser workspace…");
 
-  setWorkspaceTarget({ kind: "opfs", name });
+  try {
+    let session: MirrorSession;
 
-  await openWorkspaceDirectory(directoryHandle);
+    if (record.kind === "mirror") {
+      setStatus("Opening workspace…");
+      session = await openMirrorSession(record);
+    } else if (record.kind === "local") {
+      setStatus("Converting local folder workspace to a workspace…");
+      session = await migrateLegacyLocalWorkspace(record, {
+        onProgress: setStatus,
+      });
+    } else {
+      setStatus("Converting browser workspace…");
+      session = await migrateLegacyOpfsWorkspace(record, {
+        onProgress: setStatus,
+      });
+    }
 
-  splash.remove();
-  container.hidden = false;
-
-  await startWorkbench(container);
+    await bootMirroredWorkspaceSession(session);
+  } catch (error) {
+    setButtonsDisabled(false);
+    throw error;
+  }
 }
 
 async function openLocalFolder(): Promise<void> {
@@ -147,7 +179,28 @@ async function openLocalFolder(): Promise<void> {
       mode: "readwrite",
     });
 
-    await bootLocalWorkspace(directoryHandle);
+    if (!(await ensureWorkspacePermission(directoryHandle))) {
+      setStatus("Read/write permission was not granted for the selected folder.");
+      return;
+    }
+
+    const requestedName = window.prompt("Name for the workspace:", directoryHandle.name);
+
+    if (requestedName == null) {
+      setStatus("Workspace creation cancelled.");
+      return;
+    }
+
+    setButtonsDisabled(true);
+    setStatus("Creating workspace…");
+
+    const session = await createMirroredWorkspace({
+      name: requestedName,
+      folderHandle: directoryHandle,
+      onProgress: setStatus,
+    });
+
+    await bootMirroredWorkspaceSession(session);
   } catch (error) {
     setButtonsDisabled(false);
 
@@ -181,48 +234,68 @@ async function createBrowserWorkspace(): Promise<void> {
     setButtonsDisabled(true);
     setStatus("Creating browser workspace…");
 
-    const { handle, record } = await createOpfsWorkspace(requestedName);
+    const session = await createBrowserOnlyMirroredWorkspace({
+      name: requestedName,
+    });
 
-    await bootOpfsWorkspace(handle, record.opfsDirectoryName);
+    await bootMirroredWorkspaceSession(session);
   } catch (error) {
     setButtonsDisabled(false);
-
     setStatus(error instanceof Error ? error.message : String(error));
   }
 }
 
 async function openRecentWorkspace(record: RecentWorkspace): Promise<void> {
   try {
-    if (record.kind === "local") {
-      await bootLocalWorkspace(record.handle);
-      return;
-    }
-
-    setButtonsDisabled(true);
-    setStatus("Opening browser workspace…");
-
-    const handle = await openOpfsWorkspace(record as OpfsWorkspaceRecent);
-
-    await bootOpfsWorkspace(handle, record.name);
+    await openWorkspaceRecord(record);
   } catch (error) {
-    setButtonsDisabled(false);
-
-    if (error instanceof DOMException && error.name === "NotFoundError") {
-      setStatus(
-        `"${record.name}" is no longer available. It may have been cleared from browser storage.`,
-      );
-
-      return;
-    }
-
     setStatus(error instanceof Error ? error.message : String(error));
   }
+}
+
+async function deleteLegacyOpfsWorkspace(record: OpfsWorkspaceRecent): Promise<void> {
+  try {
+    const root = await navigator.storage.getDirectory();
+
+    try {
+      await root.removeEntry(record.opfsDirectoryName, { recursive: true });
+    } catch {
+      /* Already gone. */
+    }
+
+    try {
+      const overlayRoot = await root.getDirectoryHandle("dataverse-ide-overlay");
+      await overlayRoot.removeEntry(`opfs:${record.opfsDirectoryName}`, {
+        recursive: true,
+      });
+    } catch {
+      /* No overlay directory. */
+    }
+  } catch {
+    /* Best effort. */
+  }
+}
+
+function isNewBrowserSplashAction(hash: string = window.location.hash): boolean {
+  return hash === "#/new-browser";
+}
+
+async function runSplashAction(): Promise<boolean> {
+  if (!isNewBrowserSplashAction()) {
+    return false;
+  }
+
+  // Consume the action hash so reload does not replay it.
+  setWorkspaceHash(null);
+  void renderRecentWorkspaces();
+  void createBrowserWorkspace();
+  return true;
 }
 
 /**
  * Attempt to boot directly into the workspace identified by the URL hash,
  * skipping the folder picker (used when switching workspaces reloads the
- * page).
+ * page). Legacy workspace hashes are migrated to workspaces.
  */
 async function bootFromHash(): Promise<boolean> {
   const target = parseWorkspaceHash();
@@ -239,63 +312,135 @@ async function bootFromHash(): Promise<boolean> {
     return false;
   }
 
-  if (target.kind === "opfs") {
-    try {
-      const record = await saveOpfsWorkspace(target.name);
-      const handle = await openOpfsWorkspace(record);
+  try {
+    if (target.kind === "mirror") {
+      const record = await getMirroredWorkspace(target.id);
 
-      await bootOpfsWorkspace(handle, record.opfsDirectoryName);
+      if (record == null) {
+        setStatus("The workspace in the URL is no longer in the recent-workspaces list.");
 
+        return false;
+      }
+
+      await openWorkspaceRecord(record);
       return true;
-    } catch (error) {
-      setStatus(
-        error instanceof Error ? error.message : "The workspace in the URL is no longer available.",
+    }
+
+    const records = await listRecentWorkspaces();
+
+    if (target.kind === "local") {
+      const record = records.find(
+        (entry): entry is LocalWorkspaceRecent => entry.kind === "local" && entry.id === target.id,
       );
 
-      return false;
-    }
-  }
+      if (record == null) {
+        setStatus("The folder in the URL is no longer in the recent-workspaces list.");
 
-  if (target.kind === "local") {
-    const records = await listRecentWorkspaces();
-    const record = records.find((entry) => entry.kind === "local" && entry.id === target.id);
+        return false;
+      }
 
-    if (record == null || record.kind !== "local") {
-      setStatus("The folder in the URL is no longer in the recent-workspaces list.");
-
-      return false;
-    }
-
-    setStatus("Reopening workspace…");
-
-    try {
-      await bootLocalWorkspace(record.handle);
-
+      await openWorkspaceRecord(record);
       return true;
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Reopening the workspace failed.");
+    }
 
+    const legacyOpfs = records.find(
+      (entry): entry is OpfsWorkspaceRecent =>
+        entry.kind === "opfs" && entry.opfsDirectoryName === target.name,
+    );
+
+    if (legacyOpfs == null) {
+      setStatus("The workspace in the URL is no longer available.");
       return false;
     }
+
+    await openWorkspaceRecord(legacyOpfs);
+    return true;
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "Reopening the workspace failed.");
+    return false;
+  }
+}
+
+const DATABASE_ICON = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
+    <path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"></path>
+    <path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"></path>
+  </svg>`;
+
+const FOLDER_ICON = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"></path>
+  </svg>`;
+
+const MULTI_FOLDER_ICON = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M7 7V6.5A1.5 1.5 0 0 1 8.5 5H12l2 2h5.5A1.5 1.5 0 0 1 21 8.5V15"></path>
+    <path d="M3 9.5A1.5 1.5 0 0 1 4.5 8H9l2 2h7.5A1.5 1.5 0 0 1 20 11.5v7A1.5 1.5 0 0 1 18.5 20h-14A1.5 1.5 0 0 1 3 18.5z"></path>
+  </svg>`;
+
+const FAVORITE_ICON = `
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M12 3.5l2.65 5.37 5.93.86-4.29 4.18 1.01 5.9L12 17l-5.3 2.81 1.01-5.9-4.29-4.18 5.93-.86z"></path>
+  </svg>`;
+
+function linkedFolderCount(record: RecentWorkspace): number {
+  if (record.kind === "mirror") {
+    return record.mounts.length;
   }
 
-  return false;
+  return record.kind === "local" ? 1 : 0;
+}
+
+function recentWorkspaceIcon(count: number): string {
+  if (count === 0) {
+    return DATABASE_ICON;
+  }
+
+  return count === 1 ? FOLDER_ICON : MULTI_FOLDER_ICON;
+}
+
+function workspaceHashForRecord(record: RecentWorkspace): string {
+  if (record.kind === "mirror") {
+    return mirrorWorkspaceHash(record.id);
+  }
+
+  if (record.kind === "local") {
+    return localWorkspaceHash(record.id);
+  }
+
+  return opfsWorkspaceHash(record.opfsDirectoryName);
 }
 
 async function renderRecentWorkspaces(): Promise<void> {
   recentWorkspacesList.replaceChildren();
 
   const records = await listRecentWorkspaces();
+  const favoriteIds = new Set(listFavoriteWorkspaces().map((entry) => entry.id));
+
+  records.sort(
+    (left, right) =>
+      Number(favoriteIds.has(right.id)) - Number(favoriteIds.has(left.id)),
+  );
 
   recentWorkspacesEmpty.hidden = records.length > 0;
 
   for (const record of records) {
     const item = document.createElement("li");
-    item.className = "recent-workspace-item";
+    const favorited = favoriteIds.has(record.id);
+    item.className = `recent-workspace-item${favorited ? " is-favorite" : ""}`;
 
     const openButton = document.createElement("button");
     openButton.className = "recent-workspace-open";
     openButton.type = "button";
+
+    const folderCount = linkedFolderCount(record);
+    const icon = document.createElement("span");
+    icon.className = "recent-workspace-icon";
+    icon.innerHTML = recentWorkspaceIcon(folderCount);
+
+    const content = document.createElement("span");
+    content.className = "recent-workspace-content";
 
     const name = document.createElement("span");
     name.className = "recent-workspace-name";
@@ -303,15 +448,63 @@ async function renderRecentWorkspaces(): Promise<void> {
 
     const meta = document.createElement("span");
     meta.className = "recent-workspace-meta";
+    const rootLinked =
+      record.kind === "local" ||
+      (record.kind === "mirror" && record.mounts.some((mount) => mount.virtualPath === "/"));
+    const metaParts = [rootLinked ? "Local Folder Root" : "Browser Root"];
 
-    const locationLabel = record.kind === "local" ? "Local folder" : "Browser workspace (OPFS)";
+    if (record.kind === "mirror") {
+      const subfolderPaths = record.mounts
+        .map((mount) => mount.virtualPath)
+        .filter((virtualPath) => virtualPath !== "/");
 
-    meta.textContent = `${locationLabel} · Opened ${formatOpenedAt(record.lastOpenedAt)}`;
+      metaParts.push(...subfolderPaths.slice(0, 2));
 
-    openButton.append(name, meta);
+      if (subfolderPaths.length > 2) {
+        metaParts.push(`+${subfolderPaths.length - 2}`);
+      }
+    }
+
+    if (record.kind !== "mirror") {
+      metaParts.push("converts on open");
+    }
+
+    metaParts.push(`Opened ${formatOpenedAt(record.lastOpenedAt)}`);
+    meta.textContent = metaParts.join(" · ");
+
+    content.append(name, meta);
+    openButton.append(icon, content);
 
     openButton.addEventListener("click", () => {
       void openRecentWorkspace(record);
+    });
+
+    const favoriteButton = document.createElement("button");
+    favoriteButton.className = `recent-workspace-favorite${favorited ? " is-favorite" : ""}`;
+    favoriteButton.type = "button";
+    favoriteButton.setAttribute("aria-pressed", String(favorited));
+    favoriteButton.title = favorited
+      ? `Remove ${record.name} from favorites`
+      : `Add ${record.name} to favorites`;
+    favoriteButton.setAttribute("aria-label", favoriteButton.title);
+    favoriteButton.innerHTML = FAVORITE_ICON;
+
+    favoriteButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+
+      if (favorited) {
+        removeFavoriteWorkspace(record.id);
+        setStatus(`Removed "${record.name}" from favorites.`);
+      } else {
+        addFavoriteWorkspace({
+          id: record.id,
+          name: record.name,
+          hash: workspaceHashForRecord(record),
+        });
+        setStatus(`Added "${record.name}" to favorites.`);
+      }
+
+      void renderRecentWorkspaces();
     });
 
     const removeButton = document.createElement("button");
@@ -325,20 +518,47 @@ async function renderRecentWorkspaces(): Promise<void> {
       event.stopPropagation();
 
       void (async () => {
-        await removeRecentWorkspace(record.id);
-        await renderRecentWorkspaces();
+        if (record.kind === "mirror") {
+          if (
+            !window.confirm(
+              `Remove "${record.name}" and delete its browser copy? Unsynced changes stored only in the mirror will be lost.`,
+            )
+          ) {
+            return;
+          }
 
+          await removeRecentWorkspace(record.id);
+          await deleteMirroredWorkspaceStorage(record);
+        } else if (record.kind === "opfs") {
+          if (
+            !window.confirm(
+              `Remove legacy browser workspace "${record.name}" and delete its browser copy?`,
+            )
+          ) {
+            return;
+          }
+
+          await removeRecentWorkspace(record.id);
+          await deleteLegacyOpfsWorkspace(record);
+        } else {
+          await removeRecentWorkspace(record.id);
+        }
+
+        removeFavoriteWorkspace(record.id);
+        await renderRecentWorkspaces();
         setStatus(`"${record.name}" was removed from recent workspaces.`);
       })();
     });
 
-    item.append(openButton, removeButton);
+    item.append(openButton, favoriteButton, removeButton);
 
     recentWorkspacesList.append(item);
   }
 }
 
 if (!supportsOpfs()) {
+  chooseFolderButton.disabled = true;
+  chooseFolderButton.title = "This browser does not support Origin Private File System workspaces.";
   newOpfsWorkspaceButton.disabled = true;
   newOpfsWorkspaceButton.title =
     "This browser does not support Origin Private File System workspaces.";
@@ -358,9 +578,13 @@ refreshRecentWorkspacesButton.addEventListener("click", () => {
 
 setStatus("Choose a workspace to begin.");
 
-void renderRecentWorkspaces();
-
 void (async () => {
+  if (await runSplashAction()) {
+    return;
+  }
+
+  await renderRecentWorkspaces();
+
   const booted = await bootFromHash();
 
   if (!booted) {
@@ -370,5 +594,6 @@ void (async () => {
   }
 })().catch((error) => {
   console.error("[Dataverse IDE] Hash-based workspace boot failed:", error);
+  void renderRecentWorkspaces();
   setStatus("Choose a workspace to begin.");
 });

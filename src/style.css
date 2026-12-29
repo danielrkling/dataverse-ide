@@ -14,15 +14,18 @@ body {
 }
 
 #splash {
+  box-sizing: border-box;
   height: 100vh;
   display: flex;
-  align-items: center;
   justify-content: center;
+  overflow-y: auto;
+  padding: 24px 0;
   color: #cccccc;
   font-family: "Segoe UI", system-ui, sans-serif;
 }
 
 .splash-inner {
+  margin: auto;
   text-align: center;
 }
 
@@ -118,14 +121,19 @@ body {
 .recent-workspaces-list {
   display: grid;
   gap: 8px;
+  max-height: min(420px, 50vh);
   margin: 12px 0 0;
-  padding: 0;
+  padding: 0 4px 0 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
+  scrollbar-color: #555555 transparent;
+  scrollbar-width: thin;
 }
 
 .recent-workspace-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 8px;
   align-items: center;
   border: 1px solid #3c3c3c;
@@ -133,7 +141,15 @@ body {
   background-color: #252526;
 }
 
+.recent-workspace-item.is-favorite {
+  border-color: #6b5a24;
+  background-color: #2b281d;
+}
+
 .recent-workspace-open {
+  display: flex;
+  gap: 12px;
+  align-items: center;
   min-width: 0;
   border: 0;
   padding: 12px;
@@ -141,6 +157,28 @@ body {
   color: #cccccc;
   text-align: left;
   cursor: pointer;
+}
+
+.recent-workspace-icon {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  color: #8f8f8f;
+}
+
+.recent-workspace-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.recent-workspace-open:hover .recent-workspace-icon {
+  color: #cccccc;
+}
+
+.recent-workspace-content {
+  min-width: 0;
+  flex: 1;
 }
 
 .recent-workspace-open:hover {
@@ -163,6 +201,47 @@ body {
   font-size: 12px;
 }
 
+.recent-workspace-favorite {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 4px;
+  padding: 0;
+  background: transparent;
+  color: #8f8f8f;
+  cursor: pointer;
+}
+
+.recent-workspace-favorite svg {
+  width: 17px;
+  height: 17px;
+  fill: transparent;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.recent-workspace-favorite:hover {
+  background-color: #3c3c3c;
+  color: #d7d7d7;
+}
+
+.recent-workspace-favorite.is-favorite {
+  color: #e2c05a;
+}
+
+.recent-workspace-favorite.is-favorite svg {
+  fill: currentColor;
+}
+
+.recent-workspace-favorite.is-favorite:hover {
+  background-color: #3c3520;
+  color: #f0d271;
+}
+
 .recent-workspace-remove {
   margin-right: 8px;
   border: 0;
@@ -178,18 +257,25 @@ body {
   color: #ffffff;
 }
 /*
- * Chat Bridge notifications list each changed file on its own line. The
- * workbench notification stylesheet collapses newlines unless the message
- * element (and its height-measuring offset helper) preserve line breaks.
+ * Chat Bridge notifications list changed files one per line. The workbench
+ * stylesheet collapses newlines here, so preserve them only for notifications
+ * from this extension; other notifications keep the workbench default wrapping.
+ * The offset helper must also preserve newlines so the toast height accounts
+ * for every file line.
  */
 .monaco-workbench
   .notifications-list-container
+  .monaco-list-row[aria-label*="Dataverse IDE Chat Bridge"]
   .notification-list-item
   .notification-list-item-message,
 .monaco-workbench
   .notifications-list-container
+  .monaco-list-row[aria-label*="Dataverse IDE Chat Bridge"]
   .notification-list-item.expanded
-  .notification-list-item-message,
+  .notification-list-item-message {
+  white-space: pre-line !important;
+}
+
 .monaco-workbench .notifications-list-container .notification-offset-helper {
   white-space: pre-line;
 }

@@ -5,6 +5,7 @@ import { contributeCommandManifest } from "../api.js";
 import { createPanelIcon, PANEL_GLYPHS, registerExtensionPanel } from "../panels.js";
 
 import { cloneRepository, normalizeGitMetadataDirectoryName } from "../git/service.js";
+import { createVscodeHandle } from "../../workspace/vscodeHandle.js";
 
 import {
   GITLAB_CONFIGURATION_PROPERTIES,
@@ -615,14 +616,6 @@ export default {
         return;
       }
 
-      const workspaceHandle = context.workspaceDirectoryHandle;
-
-      if (workspaceHandle == null) {
-        await vscode.window.showErrorMessage("GitLab: cloning requires a local workspace folder.");
-
-        return;
-      }
-
       let token = await secrets.get("token");
 
       if (token == null) {
@@ -651,7 +644,15 @@ export default {
             cancellable: false,
           },
           async () => {
-            await cloneRepository(workspaceHandle, target.url, {
+            const rootName =
+              context.workspaceRootUri.path.split("/").filter(Boolean).pop() ?? "workspace";
+            const gitHandle = createVscodeHandle(
+              context.vscode,
+              context.workspaceRootUri,
+              rootName,
+            );
+
+            await cloneRepository(gitHandle, target.url, {
               credentialsProvider:
                 token != null ? async () => ({ username: "oauth2", password: token }) : undefined,
               ref: settings.defaultBranch.length > 0 ? settings.defaultBranch : undefined,

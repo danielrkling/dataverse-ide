@@ -1,34 +1,29 @@
 /*
- * node-runtime engine: direct workspace fs.
+ * Node runtime engine client.
  *
- * The runtime does not mirror the workspace into a virtual filesystem. A
- * per-run loader reads and resolves only the modules the entry actually
- * reaches through vscode.workspace.fs, and the fs shim's writes are flushed
- * back to the workspace when the run finishes. almostnode supplies the
- * browser builtin shims (path, events, stream, ...); the loader, transpiler
- * and fs layer are local.
+ * Each run executes in a dedicated worker against the active OPFS mirror root
+ * handle. The worker owns module loading, transpilation, fs shims, network
+ * policy and user code; the host only supplies configuration, forwards output
+ * and reports changed paths back to the workspace provider / sync engine.
  */
 
+import { createModuleWorker } from "../../util/moduleWorker.js";
+import nodeWorkerUrl from "./worker.ts?worker&url";
+import fsBrokerWorkerUrl from "./fsBrokerWorker.ts?worker&url";
 import type * as vscodeType from "vscode";
 
+import { DEFAULT_NODE_FS_CACHE, type NodeFsCacheMode } from "./fsCache.js";
+import { DEFAULT_NODE_FS_MODE, getNodeFsMode, type NodeFsMode } from "./fsMode.js";
 import {
-  describePermissions,
-  permissionsForLevel,
-  type NodePermissionLevel,
-} from "./permissions.js";
-import { classifyRuntimeError, type RuntimeIssue } from "./errorInfo.js";
-import { formatStack } from "./sourceMaps.js";
-import {
-  DEFAULT_NODE_FS_CACHE,
-  EAGER_FS_EXCLUDE,
-  EAGER_FS_MAX_BYTES,
-  EAGER_FS_MAX_FILES,
-  formatByteCount,
-  type NodeFsCacheMode,
-} from "./fsCache.js";
-import { blockNetworkAccess } from "./networkGate.js";
-import { installProxyFetch } from "./proxyFetch.js";
+  BROKER_SAB_BYTES,
+  type FsBrokerWorkerMessage,
+} from "./fsBrokerProtocol.js";
+import type { RuntimeIssue } from "./errorInfo.js";
+import type { NodePermissionLevel } from "./permissions.js";
 import { isProxyConfigured, readProxySettings } from "../proxy/settings.js";
+import { permissionsForLevel } from "./permissions.js";
+import { getActiveMirrorSession } from "../../workspace/mirrorRuntime.js";
+import type { NodeWorkerIncoming, NodeWorkerOutgoing } from "./workerProtocol.js";
 
 export type DirectNodeRunOptions = {
   /** Workspace-relative cwd used for relative entry paths and process.cwd(). */
@@ -42,6 +37,8 @@ export type DirectNodeRunOptions = {
   level?: NodePermissionLevel;
   /** `lazy` hydrates on demand; `eager` preloads workspace files first. */
   fsCache?: NodeFsCacheMode;
+  /** Filesystem backend: auto chooses broker when cross-origin isolated. */
+  fsMode?: NodeFsMode;
   stdout?: (data: string) => void;
   stderr?: (data: string) => void;
   /** Runtime status lines (start/finish/retry). Defaults to the output channel. */
@@ -62,57 +59,121 @@ export type DirectNodeEngine = {
   dispose: () => void;
 };
 
-function formatArgument(argument: unknown): string {
-  if (typeof argument === "string") {
-    return argument;
-  }
+type FsBrokerHandle = {
+  sab: SharedArrayBuffer;
+  worker: Worker;
+};
 
+function canUseFsBroker(): boolean {
   try {
-    return JSON.stringify(argument);
+    return (
+      typeof SharedArrayBuffer === "function" &&
+      typeof Atomics === "object" &&
+      typeof Atomics.wait === "function" &&
+      typeof Worker === "function" &&
+      (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated === true
+    );
   } catch {
-    return String(argument);
+    return false;
   }
 }
 
-/*
- * Some CLI bins export their asynchronous main work as `__promise` instead of
- * returning it (prettier does this). Node stays alive until the underlying
- * I/O finishes; the browser runtime has no such event loop, so await the
- * exported promise explicitly before reporting the run as finished.
- */
-async function waitForEntryPromise(value: unknown): Promise<void> {
-  if (value == null || typeof value !== "object") {
-    return;
-  }
-
-  const promise = (value as { __promise?: unknown }).__promise;
-
-  if (
-    promise == null ||
-    (typeof promise !== "object" && typeof promise !== "function") ||
-    typeof (promise as PromiseLike<unknown>).then !== "function"
-  ) {
-    return;
-  }
-
-  await promise;
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
 }
 
-/*
- * Node writes go through vscode.workspace.fs, which does not fire
- * onDidSaveTextDocument. Ask the Git extension to refresh the written paths
- * so the SCM view and decorations update.
- */
-async function notifyFilesChanged(vscode: typeof vscodeType, paths: string[]): Promise<void> {
-  if (paths.length === 0) {
-    return;
+function abortError(): Error {
+  const error = new Error("Filesystem broker startup cancelled.");
+  error.name = "AbortError";
+  return error;
+}
+
+async function startFsBroker(
+  mirrorRoot: FileSystemDirectoryHandle,
+  writable: boolean,
+  signal?: AbortSignal,
+): Promise<FsBrokerHandle | undefined> {
+  if (!canUseFsBroker()) {
+    return undefined;
   }
 
-  try {
-    await vscode.commands.executeCommand("dataverseGit.refreshPaths", paths);
-  } catch {
-    /* Git may be disabled or the workspace may not be a repository. */
+  if (signal?.aborted === true) {
+    throw abortError();
   }
+
+  const sab = new SharedArrayBuffer(BROKER_SAB_BYTES);
+  const worker = createModuleWorker(fsBrokerWorkerUrl, {
+    name: "dataverse-node-fs-broker",
+  });
+
+  return new Promise<FsBrokerHandle>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = (): void => {
+      worker.removeEventListener("message", onMessage);
+      worker.removeEventListener("error", onError);
+      worker.removeEventListener("messageerror", onMessageError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: Error): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      worker.terminate();
+      reject(error);
+    };
+
+    const onMessage = (event: MessageEvent<FsBrokerWorkerMessage>): void => {
+      const message = event.data;
+
+      if (message?.type === "ready") {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanup();
+        resolve({ sab, worker });
+        return;
+      }
+
+      if (message?.type === "ready-error") {
+        fail(new Error(message.error.message));
+      }
+    };
+
+    const onError = (event: ErrorEvent): void => {
+      fail(new Error(event.message || "Filesystem broker worker failed."));
+    };
+
+    const onMessageError = (): void => {
+      fail(new Error("Filesystem broker worker message could not be deserialized."));
+    };
+
+    const onAbort = (): void => {
+      fail(abortError());
+    };
+
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", onError);
+    worker.addEventListener("messageerror", onMessageError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      worker.postMessage({
+        type: "init",
+        mirrorRoot,
+        sab,
+        writable,
+      } satisfies import("./fsBrokerProtocol.js").FsBrokerBrokerInitMessage);
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
 }
 
 export function createDirectNodeEngine(
@@ -120,263 +181,270 @@ export function createDirectNodeEngine(
   rootUri: vscodeType.Uri,
   outputChannel: vscodeType.OutputChannel,
 ): DirectNodeEngine {
+  let nextRunId = 1;
+  const activeWorkers = new Set<Worker>();
+
+  async function notifyFilesChanged(paths: string[]): Promise<void> {
+    if (paths.length === 0) {
+      return;
+    }
+
+    try {
+      await vscode.commands.executeCommand("dataverseGit.refreshPaths", paths);
+    } catch {
+      /* Git may be disabled or the workspace may not be a repository. */
+    }
+  }
+
   async function runProgram(
     entryPath: string,
     options: DirectNodeRunOptions = {},
   ): Promise<number> {
+    if (options.signal?.aborted === true) {
+      return 130;
+    }
+
+    const session = getActiveMirrorSession();
+
+    if (session == null) {
+      throw new Error("No active workspace is available for the Node runtime.");
+    }
+
     const level = options.level ?? "trusted";
     const permissions = permissionsForLevel(level);
     const fsCache = options.fsCache ?? DEFAULT_NODE_FS_CACHE;
+    const fsMode = options.fsMode ?? (getNodeFsMode(vscode, rootUri) || DEFAULT_NODE_FS_MODE);
     const proxySettings = readProxySettings(vscode, rootUri);
     const useProxy =
       permissions.network === "allowed" &&
       proxySettings.useForNodeRuntime &&
       isProxyConfigured(proxySettings.proxyUrl);
-
-    if (options.signal?.aborted === true) {
-      return 130;
-    }
-
-    /*
-     * Imported on first run so extension activation does not pull the
-     * almostnode shims or esbuild-wasm into the boot chunk.
-     */
-    const [
-      { createProcess },
-      { createRuntimeFs },
-      { createModuleLoader },
-      { createWorkspaceFs, normalizePath, joinPath },
-    ] = await Promise.all([
-      import("almostnode"),
-      import("./fsShim.js"),
-      import("./loader.js"),
-      import("./workspace.js"),
-    ]);
-
-    const cwd = normalizePath(options.cwd ?? "");
-    const normalized = normalizePath(
-      entryPath.startsWith("/") ? entryPath : joinPath(cwd, entryPath),
-    );
-    const started = Date.now();
+    const runId = nextRunId++;
     const log =
       options.log ??
       ((line: string) => {
         outputChannel.appendLine(line);
       });
-    const stdout =
-      options.stdout ??
-      ((data: string) => {
-        outputChannel.append(data);
-      });
-    const stderr =
-      options.stderr ??
-      ((data: string) => {
-        outputChannel.append(data);
-      });
 
-    log(`[node] Running ${normalized} (${level}: ${describePermissions(permissions)})…`);
+    let broker: FsBrokerHandle | undefined;
 
-    const reader = createWorkspaceFs(vscode, rootUri, {
-      writable: permissions.filesystem === "read-write",
-    });
-    const runtimeFs = createRuntimeFs({
-      reader,
-      cwd: cwd.length === 0 ? "/" : `/${cwd}`,
-      writable: permissions.filesystem === "read-write",
-    });
+    if (fsMode !== "hydrate") {
+      if (!canUseFsBroker()) {
+        if (fsMode === "broker") {
+          log(
+            "[node] SharedArrayBuffer filesystem broker is unavailable in this environment; using hydrate mode.",
+          );
+        }
+      } else {
+        try {
+          broker = await startFsBroker(
+            session.mirrorHandle,
+            permissions.filesystem === "read-write",
+            options.signal,
+          );
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") {
+            return 130;
+          }
 
-    if (fsCache === "eager") {
-      const preloadStarted = Date.now();
-
-      try {
-        const uris = await vscode.workspace.findFiles(
-          "**/*",
-          EAGER_FS_EXCLUDE,
-          EAGER_FS_MAX_FILES + 1,
-        );
-        const limited = uris.length > EAGER_FS_MAX_FILES;
-        const paths = uris
-          .slice(0, EAGER_FS_MAX_FILES)
-          .map((uri) => vscode.workspace.asRelativePath(uri, false).replaceAll("\\", "/"))
-          .filter((path) => path.length > 0);
-        const preloaded = await runtimeFs.preload(paths, {
-          maxBytes: EAGER_FS_MAX_BYTES,
-        });
-
-        log(
-          `[node] Eager fs cache: ${preloaded.files} file(s), ` +
-            `${formatByteCount(preloaded.bytes)} in ${Date.now() - preloadStarted}ms` +
-            (limited ? ` (limited to ${EAGER_FS_MAX_FILES} paths)` : "") +
-            (preloaded.skipped > 0
-              ? `, ${preloaded.skipped} path(s) left lazy by the size cap`
-              : "") +
-            ".",
-        );
-      } catch (error) {
-        log(
-          `[node] Eager fs preload failed; falling back to lazy hydration: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+          log(
+            `[node] Could not start filesystem broker: ${
+              error instanceof Error ? error.message : String(error)
+            }; using hydrate mode.`,
+          );
+        }
       }
     }
 
-    const runtimeProcess = createProcess({
-      cwd: cwd.length === 0 ? "/" : `/${cwd}`,
-      env: {
-        NODE_ENV: "development",
-        ...options.env,
-      },
-      onStdout: stdout,
-      onStderr: stderr,
-    });
-
-    /*
-     * almostnode's stdin stream is not async-iterable. CLIs that read stdin
-     * (`prettier` with no file arguments, for example) use `for await` and
-     * would throw instead of seeing EOF. The browser shell has no piped
-     * stdin, so expose an empty async iterator.
-     */
-    const stdin = (runtimeProcess as unknown as { stdin?: Record<PropertyKey, unknown> }).stdin;
-
-    if (stdin != null && typeof stdin[Symbol.asyncIterator] !== "function") {
-      stdin[Symbol.asyncIterator] = async function* () {
-        /* EOF */
-      };
+    if (isSignalAborted(options.signal)) {
+      broker?.worker.terminate();
+      return 130;
     }
 
-    const loader = createModuleLoader({
-      reader,
-      runtimeFs,
-      process: runtimeProcess,
-      onConsole: (method, args) => {
-        const message = args.map(formatArgument).join(" ");
+    return new Promise<number>((resolve) => {
+      const worker = createModuleWorker(nodeWorkerUrl, {
+        name: `dataverse-node-${runId}`,
+      });
+      activeWorkers.add(worker);
 
-        /*
-         * Terminal runs own stdout; keep console output in the stream
-         * instead of the output channel. The terminal does not need the
-         * `[node:...]` prefix on every script console line.
-         */
-        if (options.log == null) {
-          outputChannel.appendLine(`[node:${method}] ${message}`);
+      if (broker != null) {
+        activeWorkers.add(broker.worker);
+      }
+
+      let settled = false;
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (cancelTimer != null) {
+          clearTimeout(cancelTimer);
+          cancelTimer = undefined;
+        }
+
+        options.signal?.removeEventListener("abort", onAbort);
+        activeWorkers.delete(worker);
+        worker.terminate();
+
+        if (broker != null) {
+          activeWorkers.delete(broker.worker);
+          broker.worker.terminate();
+        }
+      };
+
+      const finish = (exitCode: number): void => {
+        if (settled) {
           return;
         }
 
-        const line =
-          options.prefixConsole === false ? `${message}\n` : `[node:${method}] ${message}\n`;
+        settled = true;
+        cleanup();
+        resolve(exitCode);
+      };
 
-        if (method === "error" || method === "warn") {
-          stderr(line);
-        } else {
-          stdout(line);
-        }
-      },
-      onRetry: (message) => {
-        log(`[node] ${message} (retrying run)…`);
-      },
-    });
+      if (broker != null) {
+        const brokerWorker = broker.worker;
 
-    if (permissions.network === "blocked" || useProxy) {
-      /*
-       * esbuild-wasm fetches its gzip wasm asset on first transform. Warm
-       * the shared instance before installing the network guard or proxy, so
-       * TypeScript/JSX transpilation still works at workspace level while
-       * user code keeps its network policy.
-       */
-      const { ensureEsbuildCompilerReady } = await import("../esbuild/compiler.js");
+        brokerWorker.addEventListener("error", (event) => {
+          if (settled) {
+            return;
+          }
 
-      await ensureEsbuildCompilerReady();
-    }
+          (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+            `[node] Filesystem broker error: ${event.message || "unknown worker error"}\n`,
+          );
+          finish(1);
+        });
 
-    const proxyGuard = useProxy ? installProxyFetch(proxySettings.proxyUrl) : undefined;
-    const networkGuard = permissions.network === "blocked" ? blockNetworkAccess() : undefined;
+        brokerWorker.addEventListener("messageerror", () => {
+          if (settled) {
+            return;
+          }
 
-    if (useProxy) {
-      log("[node] Network requests are routed through the configured proxy.");
-    }
-
-    let exitCode = 0;
-
-    try {
-      const entryExports = await loader.run(normalized, options.argv);
-
-      await waitForEntryPromise(entryExports);
-
-      if (options.signal != null && options.signal.aborted) {
-        exitCode = 130;
-        stderr("[node] Cancelled.\n");
+          (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+            "[node] Filesystem broker message could not be deserialized.\n",
+          );
+          finish(1);
+        });
       }
 
-      /*
-       * CJS modules return synchronously even when they start async work
-       * (`void main()`, top-level await, fs/promises chains). Wait for the
-       * tracked workspace operations before flushing/reporting completion.
-       */
-      await runtimeFs.waitForIdle();
-
-      log(`[node] Finished in ${Date.now() - started}ms.`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const exit = /^Process exited with code (\d+)/.exec(message);
-
-      if (options.signal != null && options.signal.aborted) {
-        exitCode = 130;
-        stderr("[node] Cancelled.\n");
-        log("[node] Cancelled.");
-      } else if (exit != null) {
-        exitCode = Number(exit[1]);
-        log(`[node] Exited with code ${exitCode}.`);
-      } else {
-        exitCode = 1;
-
-        const issue = classifyRuntimeError(error);
-
-        options.onIssue?.(issue);
-
-        const stack = error instanceof Error && error.stack != null ? formatStack(error.stack) : "";
-        const detail = stack.includes(message) ? stack : `${message}\n${stack}`;
-
-        stderr(`[node] ${detail.trim()}\n`);
-        log(`[node] ${issue.summary}`);
-
-        if (options.log == null) {
-          outputChannel.show(true);
+      const onAbort = (): void => {
+        if (settled) {
+          return;
         }
-      }
-    } finally {
+
+        try {
+          const cancel: NodeWorkerIncoming = { type: "cancel", runId };
+          worker.postMessage(cancel);
+        } catch {
+          /* Worker may already be shutting down. */
+        }
+
+        cancelTimer ??= setTimeout(() => finish(130), 750);
+      };
+
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      worker.addEventListener("message", (event: MessageEvent<NodeWorkerOutgoing>) => {
+        const message = event.data;
+
+        if (message.runId !== runId) {
+          return;
+        }
+
+        switch (message.type) {
+          case "stdout":
+            (options.stdout ?? ((data: string) => outputChannel.append(data)))(message.data);
+            break;
+
+          case "stderr":
+            (options.stderr ?? ((data: string) => outputChannel.append(data)))(message.data);
+            break;
+
+          case "log":
+            log(message.line);
+            break;
+
+          case "issue":
+            options.onIssue?.(message.issue);
+            break;
+
+          case "exit": {
+            if (message.changedPaths.length > 0) {
+              if (message.changes != null && message.changes.length > 0) {
+                const writes = message.changes
+                  .filter((change) => change.kind !== "delete")
+                  .map((change) => change.path);
+                const deletes = message.changes
+                  .filter((change) => change.kind === "delete")
+                  .map((change) => change.path);
+
+                if (writes.length > 0) {
+                  session.engine.notifyExternalMirrorChanges(writes, "write");
+                }
+
+                if (deletes.length > 0) {
+                  session.engine.notifyExternalMirrorChanges(deletes, "delete");
+                }
+              } else {
+                session.engine.notifyExternalMirrorChanges(message.changedPaths, "write");
+              }
+
+              void notifyFilesChanged(message.changedPaths);
+            }
+
+            if (message.exitCode !== 0 && options.log == null) {
+              outputChannel.show(true);
+            }
+
+            finish(message.exitCode);
+            break;
+          }
+        }
+      });
+
+      worker.addEventListener("error", (event) => {
+        const detail = event.message || "unknown worker error";
+
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          `[node] Worker error: ${detail}\n`,
+        );
+        finish(1);
+      });
+
+      worker.addEventListener("messageerror", () => {
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          "[node] Worker message could not be deserialized.\n",
+        );
+        finish(1);
+      });
+
       try {
-        await runtimeFs.waitForIdle();
-      } catch {
-        /* Idle tracking is best-effort. */
-      }
+        const runMessage: NodeWorkerIncoming = {
+          type: "run",
+          runId,
+          mirrorRoot: session.mirrorHandle,
+          fsBrokerSab: broker?.sab,
+          entryPath,
+          cwd: options.cwd,
+          argv: options.argv,
+          env: options.env,
+          level,
+          fsCache,
+          baseUrl: document.baseURI,
+          proxyUrl: useProxy ? proxySettings.proxyUrl : undefined,
+          consoleToOutputChannel: options.log == null,
+          prefixConsole: options.prefixConsole,
+        };
 
-      networkGuard?.restore();
-      proxyGuard?.restore();
-
-      /*
-       * Keep the loader alive for pending dynamic imports and timers; it is
-       * unreachable once this run ends, so its caches follow it.
-       */
-      try {
-        const flushed = await runtimeFs.flush();
-
-        if (flushed.applied > 0) {
-          log(`[node] Wrote ${flushed.applied} filesystem change(s) to the workspace.`);
-        }
-
-        if (flushed.changed.length > 0) {
-          await notifyFilesChanged(vscode, flushed.changed);
-        }
-
-        for (const failure of flushed.errors) {
-          log(`[node] fs flush failed: ${failure}`);
-        }
+        worker.postMessage(runMessage);
       } catch (error) {
-        log(`[node] fs flush failed: ${error instanceof Error ? error.message : String(error)}`);
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          `[node] Could not start worker: ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        );
+        finish(1);
       }
-    }
-
-    return exitCode;
+    });
   }
 
   return {
@@ -390,7 +458,14 @@ export function createDirectNodeEngine(
         fsCache: options?.fsCache,
       });
     },
+
     runProgram,
-    dispose() {},
+
+    dispose() {
+      for (const worker of [...activeWorkers]) {
+        activeWorkers.delete(worker);
+        worker.terminate();
+      }
+    },
   };
 }
