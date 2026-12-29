@@ -108,6 +108,9 @@ Direct commands remain:
 - **`Chat Bridge: Preview Patch`**
 - **`Chat Bridge: Undo Last Apply`**, **`Redo Last Undo`**, **`Show Apply History`**
 
+The status bar **Chat Bridge** item opens the same quick actions: Smart Paste, Flatten Configured,
+Copy Configured, and Edit Configured (opens the `dataverseIde.flatten` settings).
+
 ## Context requests
 
 ```text
@@ -270,6 +273,7 @@ heading and fenced block. It is still the fastest way to give the chat a broad s
 - **`Flatten: Combine Selected Files into Markdown`** — explorer context menu or palette.
 - **`Flatten: Combine Configured Files into Markdown`** — uses `dataverseIde.flatten.*`.
 - **`Flatten: Copy Configured Files to Clipboard`** — same but copies instead of writing.
+- **`Chat Bridge: Edit Flatten Configuration`** — opens the `dataverseIde.flatten` settings.
 - Shell command: `flatten [path...]`, `flatten --configured`, `flatten --config <name>`,
   `flatten --list`.
 
@@ -294,6 +298,8 @@ Detailed flatten settings live under `dataverseIde.flatten.*`:
 | `Chat Bridge: Undo Last Apply` / `Redo Last Undo` / `Show Apply History`                       | History controls.                                       |
 | `Chat Bridge: New Patch Buffer`                                                                | Open an empty editor for a pasted reply.                |
 | `Chat Bridge: Flatten Selected Files` / `Flatten Configured Files` / `Copy Configured Flatten` | Build and copy context bundles.                         |
+| `Chat Bridge: Edit Flatten Configuration`                                                      | Open the flatten settings in the Settings editor.       |
+| `Chat Bridge: Show Actions`                                                                    | Open the Chat Bridge status bar action picker.          |
 
 ## Settings
 

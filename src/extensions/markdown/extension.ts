@@ -48,8 +48,13 @@ const COMMAND_OPEN = "dataverseIde.markdown.openPreview";
 const COMMAND_OPEN_TO_SIDE = "dataverseIde.markdown.openPreviewToSide";
 const COMMAND_SHOW_SOURCE = "dataverseIde.markdown.showSource";
 const COMMAND_TOGGLE = "dataverseIde.markdown.togglePreview";
+const COMMAND_EXPORT_PDF = "dataverseIde.markdown.exportPdf";
+
+const PRINT_IMAGE_TIMEOUT_MS = 10_000;
+const PRINT_CLEANUP_TIMEOUT_MS = 5 * 60_000;
 
 let api: typeof vscodeType;
+let outputChannel: vscodeType.OutputChannel | undefined;
 
 function previewResource(documentUri: vscodeType.Uri): URI {
   return URI.parse(`${PREVIEW_SCHEME}:/${encodeURIComponent(documentUri.toString())}`);
@@ -141,12 +146,13 @@ function resolveHref(documentUri: vscodeType.Uri, href: string): vscodeType.Uri 
 async function inlineLocalImages(
   fragment: DocumentFragment,
   documentUri: vscodeType.Uri,
+  eagerImages: boolean,
 ): Promise<void> {
   const images = Array.from(fragment.querySelectorAll("img"));
 
   await Promise.all(
     images.map(async (image) => {
-      image.setAttribute("loading", "lazy");
+      image.setAttribute("loading", eagerImages ? "eager" : "lazy");
       image.setAttribute("referrerpolicy", "no-referrer");
 
       const src = image.getAttribute("src");
@@ -228,7 +234,11 @@ function createMarkdownRenderer() {
   return renderer;
 }
 
-async function renderMarkdownHtml(text: string, documentUri: vscodeType.Uri): Promise<string> {
+async function renderMarkdownHtml(
+  text: string,
+  documentUri: vscodeType.Uri,
+  options?: { eagerImages?: boolean },
+): Promise<string> {
   const rendered = String(
     await marked.parse(text, {
       async: true,
@@ -260,7 +270,7 @@ async function renderMarkdownHtml(text: string, documentUri: vscodeType.Uri): Pr
   const template = document.createElement("template");
   template.innerHTML = sanitized;
 
-  await inlineLocalImages(template.content, documentUri);
+  await inlineLocalImages(template.content, documentUri, options?.eagerImages === true);
 
   return template.innerHTML;
 }
@@ -435,6 +445,391 @@ del { color: var(--vscode-descriptionForeground); }
   vertical-align: middle;
 }
 `;
+
+/*
+ * Standalone light-theme stylesheet for the print document. The preview CSS
+ * relies on workbench theme variables, which do not exist inside the detached
+ * print iframe, so the print document gets explicit colors and pagination
+ * rules instead.
+ */
+const PRINT_CSS = `
+@page {
+  margin: 16mm 14mm 18mm;
+}
+
+:root {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  color: #1f2328;
+  background: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Ubuntu, "Helvetica Neue", Arial, sans-serif;
+  font-size: 11pt;
+  line-height: 1.55;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.markdown-body {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  overflow-wrap: break-word;
+}
+
+.markdown-body > :first-child {
+  margin-top: 0;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  margin: 1.25em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.25;
+  break-after: avoid;
+  page-break-after: avoid;
+  break-inside: avoid;
+}
+
+h1 { font-size: 1.9em; padding-bottom: 0.3em; border-bottom: 1px solid #d0d7de; }
+h2 { font-size: 1.45em; padding-bottom: 0.3em; border-bottom: 1px solid #d0d7de; }
+h3 { font-size: 1.2em; }
+h4 { font-size: 1em; }
+h5 { font-size: 0.875em; }
+h6 { font-size: 0.85em; color: #57606a; }
+
+p, ul, ol, blockquote, pre, table {
+  margin: 0 0 0.9em;
+}
+
+p, li {
+  orphans: 3;
+  widows: 3;
+}
+
+ul, ol {
+  padding-left: 1.8em;
+}
+
+li + li {
+  margin-top: 0.2em;
+}
+
+li > p {
+  margin-top: 0.8em;
+}
+
+a {
+  color: #0969da;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+strong { font-weight: 600; }
+
+code, kbd, samp {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.88em;
+}
+
+:not(pre) > code {
+  padding: 0.12em 0.35em;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  background: #f6f8fa;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  padding: 12px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #f6f8fa;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 0.86em;
+  white-space: inherit;
+}
+
+pre.diff-block {
+  background: #f6f8fa;
+}
+
+.diff-add { color: #1a7f37; }
+.diff-remove { color: #cf222e; }
+.diff-update { color: #9a6700; }
+.diff-conflict { color: #cf222e; font-weight: 600; }
+.diff-skip { color: #57606a; }
+
+blockquote {
+  padding: 0 1em;
+  color: #57606a;
+  border-left: 4px solid #d0d7de;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+hr {
+  height: 0;
+  margin: 1.5em 0;
+  border: 0;
+  border-top: 1px solid #d0d7de;
+}
+
+table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92em;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+th, td {
+  padding: 6px 10px;
+  border: 1px solid #d0d7de;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+th {
+  font-weight: 600;
+  background: #f6f8fa;
+}
+
+tr:nth-child(2n) td {
+  background: #fbfcfd;
+}
+
+img {
+  max-width: 100%;
+  max-height: 90vh;
+  object-fit: contain;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+del { color: #6e7781; }
+
+.markdown-body .task-list-item {
+  list-style: none;
+}
+
+.markdown-body .task-list-item input {
+  margin: 0 0.35em 0.2em -1.35em;
+  vertical-align: middle;
+}
+`;
+
+function documentTitleFor(documentUri: vscodeType.Uri): string {
+  const name = basename(documentUri);
+  const withoutExtension = name.replace(/\.[^.]+$/, "");
+
+  return withoutExtension.length > 0 ? withoutExtension : name;
+}
+
+function isMarkdownPath(path: string): boolean {
+  return /\.(?:md|markdown|mdown|mkd|mkdn|mdwn|mdtxt|mdtext)$/i.test(path);
+}
+
+function buildPrintDocument(title: string, bodyHtml: string): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<style>${PRINT_CSS}</style>
+</head>
+<body>
+<article class="markdown-body">${bodyHtml}</article>
+</body>
+</html>`;
+}
+
+function waitForImage(image: HTMLImageElement): Promise<void> {
+  if (image.complete) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: number | undefined;
+
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+
+      if (timer != null) {
+        window.clearTimeout(timer);
+      }
+
+      image.removeEventListener("load", finish);
+      image.removeEventListener("error", finish);
+      resolve();
+    };
+
+    image.addEventListener("load", finish);
+    image.addEventListener("error", finish);
+    timer = window.setTimeout(finish, PRINT_IMAGE_TIMEOUT_MS);
+
+    if (image.complete) {
+      finish();
+    }
+  });
+}
+
+async function waitForPrintableDocument(frameDocument: Document): Promise<void> {
+  await Promise.all(Array.from(frameDocument.images).map(waitForImage));
+
+  try {
+    await frameDocument.fonts?.ready;
+  } catch {
+    // Printing must still proceed when the Font Loading API is unavailable.
+  }
+}
+
+async function printHtmlDocument(html: string, documentUri: vscodeType.Uri): Promise<void> {
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.tabIndex = -1;
+  iframe.style.position = "fixed";
+  iframe.style.left = "-10000px";
+  iframe.style.top = "0";
+  iframe.style.width = "794px";
+  iframe.style.height = "1123px";
+  iframe.style.border = "0";
+  iframe.style.pointerEvents = "none";
+
+  const loaded = new Promise<void>((resolve, reject) => {
+    iframe.addEventListener("load", () => resolve(), { once: true });
+    iframe.addEventListener(
+      "error",
+      () => reject(new Error("Could not load the print document.")),
+      { once: true },
+    );
+  });
+
+  document.body.appendChild(iframe);
+
+  try {
+    iframe.srcdoc = html;
+    await loaded;
+
+    const frameWindow = iframe.contentWindow;
+    const frameDocument = iframe.contentDocument;
+
+    if (frameWindow == null || frameDocument == null) {
+      throw new Error("Could not create the print document.");
+    }
+
+    await waitForPrintableDocument(frameDocument);
+
+    let cleanedUp = false;
+    let cleanupTimer: number | undefined;
+
+    const cleanup = () => {
+      if (cleanedUp) {
+        return;
+      }
+
+      cleanedUp = true;
+
+      if (cleanupTimer != null) {
+        window.clearTimeout(cleanupTimer);
+      }
+
+      iframe.remove();
+    };
+
+    frameWindow.addEventListener("afterprint", cleanup, { once: true });
+    window.addEventListener("afterprint", cleanup, { once: true });
+
+    try {
+      frameWindow.focus();
+      frameWindow.print();
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+
+    outputChannel?.appendLine(`[markdown] Opened print dialog for ${documentUri.toString()}.`);
+    cleanupTimer = window.setTimeout(cleanup, PRINT_CLEANUP_TIMEOUT_MS);
+  } catch (error) {
+    iframe.remove();
+    throw error;
+  }
+}
+
+function markdownTargetUri(value: unknown): vscodeType.Uri | undefined {
+  const candidate = asUri(value);
+
+  if (candidate != null && candidate.scheme !== PREVIEW_SCHEME) {
+    return candidate;
+  }
+
+  return activeMarkdownUri();
+}
+
+async function exportMarkdownAsPdf(value?: unknown): Promise<void> {
+  const target = markdownTargetUri(value);
+
+  if (target == null) {
+    void api.window.showInformationMessage("Open a Markdown file before exporting to PDF.");
+
+    return;
+  }
+
+  try {
+    const document = await api.workspace.openTextDocument(target);
+
+    if (document.languageId !== "markdown" && !isMarkdownPath(target.path)) {
+      void api.window.showInformationMessage("The active file is not a Markdown document.");
+
+      return;
+    }
+
+    const bodyHtml = await renderMarkdownHtml(document.getText(), target, { eagerImages: true });
+    const html = buildPrintDocument(documentTitleFor(target), bodyHtml);
+
+    await printHtmlDocument(html, target);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    outputChannel?.appendLine(
+      `[markdown] Could not export ${target.toString()} to PDF: ${message}`,
+    );
+    void api.window.showErrorMessage(`Could not export Markdown to PDF: ${message}`);
+  }
+}
 
 class MarkdownPreviewEditorInput extends SimpleEditorInput {
   static readonly ID = PREVIEW_EDITOR_ID;
@@ -762,6 +1157,7 @@ function registerPreviewCommands(): vscodeType.Disposable {
     ),
     api.commands.registerCommand(COMMAND_SHOW_SOURCE, () => showMarkdownSource()),
     api.commands.registerCommand(COMMAND_TOGGLE, () => toggleMarkdownPreview()),
+    api.commands.registerCommand(COMMAND_EXPORT_PDF, (uri?: unknown) => exportMarkdownAsPdf(uri)),
 
     /*
      * Override the built-in webview commands. The most recently registered
@@ -799,11 +1195,13 @@ export default {
 
   async activate(context: ExtensionContext): Promise<vscodeType.Disposable> {
     api = context.vscode;
+    outputChannel = context.outputChannel;
 
     await contributeExtensionManifest({
       id: "markdown",
       displayName: "Dataverse IDE Markdown",
       description: "DOM-based Markdown preview that does not require webviews or service workers.",
+      readme: true,
       commands: [
         {
           command: COMMAND_OPEN,
@@ -825,6 +1223,11 @@ export default {
           title: "Markdown: Toggle Preview (DOM)",
           icon: "$(preview)",
         },
+        {
+          command: COMMAND_EXPORT_PDF,
+          title: "Markdown: Print / Save as PDF (DOM)",
+          icon: "$(file-pdf)",
+        },
       ],
       menus: [
         {
@@ -832,6 +1235,20 @@ export default {
           command: COMMAND_SHOW_SOURCE,
           when: `activeCustomEditorId == '${PREVIEW_EDITOR_ID}'`,
           group: "navigation@1",
+        },
+        {
+          menu: "editor/title",
+          command: COMMAND_EXPORT_PDF,
+          when:
+            `resourceExtname == .md || resourceExtname == .markdown || ` +
+            `activeCustomEditorId == '${PREVIEW_EDITOR_ID}'`,
+          group: "navigation@2",
+        },
+        {
+          menu: "explorer/context",
+          command: COMMAND_EXPORT_PDF,
+          when: "resourceExtname == .md || resourceExtname == .markdown",
+          group: "navigation@50",
         },
       ],
       keybindings: [

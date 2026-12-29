@@ -38,6 +38,7 @@ import type { ExtensionContext, IdeExtension } from "../../api.js";
 const COMMAND_FLATTEN_SELECTED = "dataverseIde.flatten.selected";
 const COMMAND_FLATTEN_CONFIGURED = "dataverseIde.flatten.configured";
 const COMMAND_FLATTEN_COPY_CONFIGURED = "dataverseIde.flatten.copyConfigured";
+const COMMAND_FLATTEN_EDIT_CONFIGURED = "dataverseIde.flatten.editConfigured";
 
 const SETTING_NAME = "name";
 const SETTING_INCLUDE = "include";
@@ -1203,6 +1204,10 @@ export const MANIFEST = {
       command: COMMAND_FLATTEN_COPY_CONFIGURED,
       title: "Chat Bridge: Copy Configured Flatten",
     },
+    {
+      command: COMMAND_FLATTEN_EDIT_CONFIGURED,
+      title: "Chat Bridge: Edit Flatten Configuration",
+    },
   ],
   configuration: {
     title: "Dataverse IDE Flatten",
@@ -1553,6 +1558,13 @@ export default {
       },
     );
 
+    const flattenEditConfiguredCommand = vscode.commands.registerCommand(
+      COMMAND_FLATTEN_EDIT_CONFIGURED,
+      async () => {
+        await vscode.commands.executeCommand("workbench.action.openSettings", CONFIG_SECTION);
+      },
+    );
+
     const terminalCommand = registerFlattenTerminalCommands(vscode, context.workspaceRootUri);
 
     outputChannel.appendLine("[flatten] extension activated.");
@@ -1562,6 +1574,7 @@ export default {
         flattenCommand.dispose();
         flattenConfiguredCommand.dispose();
         flattenCopyConfiguredCommand.dispose();
+        flattenEditConfiguredCommand.dispose();
         terminalCommand.dispose();
       },
     };

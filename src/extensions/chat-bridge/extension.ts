@@ -31,7 +31,20 @@ type ActivatablePart = {
 
 const SUB_MANIFESTS: ManifestInput[] = [FLATTEN_MANIFEST, PATCH_MANIFEST, BRIDGE_MANIFEST];
 
-const commands = SUB_MANIFESTS.flatMap((manifest) => manifest.commands);
+const COMMAND_SHOW_ACTIONS = "dataverseIde.chatBridge.showActions";
+
+const COMMAND_SMART_PASTE = "dataverseIde.bridge.smartPaste";
+const COMMAND_FLATTEN_CONFIGURED = "dataverseIde.flatten.configured";
+const COMMAND_COPY_CONFIGURED = "dataverseIde.flatten.copyConfigured";
+const COMMAND_EDIT_CONFIGURED = "dataverseIde.flatten.editConfigured";
+
+const commands = [
+  {
+    command: COMMAND_SHOW_ACTIONS,
+    title: "Chat Bridge: Show Actions",
+  },
+  ...SUB_MANIFESTS.flatMap((manifest) => manifest.commands),
+];
 const keybindings = SUB_MANIFESTS.flatMap((manifest) => manifest.keybindings ?? []);
 const menus = SUB_MANIFESTS.flatMap((manifest) => manifest.menus ?? []);
 const properties = Object.assign(
@@ -81,6 +94,59 @@ export default {
     await activatePart("flatten", flattenExtension);
     await activatePart("patch", patchExtension);
     await activatePart("bridge", bridgeExtension);
+
+    const showActionsCommand = context.vscode.commands.registerCommand(
+      COMMAND_SHOW_ACTIONS,
+      async () => {
+        const picked = await context.vscode.window.showQuickPick(
+          [
+            {
+              label: "$(inbox) Smart Paste",
+              description: "Route the clipboard to a context request or patch",
+              command: COMMAND_SMART_PASTE,
+            },
+            {
+              label: "$(file-text) Flatten Configured",
+              description: "Write the configured flatten bundle",
+              command: COMMAND_FLATTEN_CONFIGURED,
+            },
+            {
+              label: "$(clippy) Copy Configured",
+              description: "Copy the configured flatten bundle to the clipboard",
+              command: COMMAND_COPY_CONFIGURED,
+            },
+            {
+              label: "$(settings-gear) Edit Configured",
+              description: "Open the flatten configuration settings",
+              command: COMMAND_EDIT_CONFIGURED,
+            },
+          ],
+          {
+            title: "Chat Bridge",
+            placeHolder: "Choose an action.",
+          },
+        );
+
+        if (picked != null) {
+          await context.vscode.commands.executeCommand(picked.command);
+        }
+      },
+    );
+
+    const statusBar = context.vscode.window.createStatusBarItem(
+      "dataverseIde.chatBridge.status",
+      context.vscode.StatusBarAlignment.Right,
+      100,
+    );
+
+    statusBar.name = "Chat Bridge";
+    statusBar.text = "$(comment-discussion) Chat Bridge";
+    statusBar.tooltip =
+      "Chat Bridge actions: Smart Paste, Flatten Configured, Copy Configured, Edit Configured";
+    statusBar.command = COMMAND_SHOW_ACTIONS;
+    statusBar.show();
+
+    disposables.push(showActionsCommand, statusBar);
 
     context.outputChannel.appendLine("[chat-bridge] extension activated.");
 

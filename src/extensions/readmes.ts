@@ -5,6 +5,7 @@ import esbuild from "./esbuild/README.md?raw";
 import git from "./git/README.md?raw";
 import gitlab from "./gitlab/README.md?raw";
 import html from "./html/README.md?raw";
+import markdown from "./markdown/README.md?raw";
 import nodeRuntime from "./node-runtime/README.md?raw";
 import npm from "./npm/README.md?raw";
 import proxy from "./proxy/README.md?raw";
@@ -27,6 +28,7 @@ export const extensionReadmes: Record<string, string> = {
   dataverse,
   esbuild,
   html,
+  markdown,
   "node-runtime": nodeRuntime,
   terminal,
   npm,

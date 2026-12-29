@@ -19,7 +19,7 @@ body {
   align-items: center;
   justify-content: center;
   color: #cccccc;
-  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-family: "Segoe UI", system-ui, sans-serif;
 }
 
 .splash-inner {
@@ -51,7 +51,6 @@ body {
   color: #f14c4c;
   min-height: 1.4em;
 }
-
 
 .splash-actions {
   display: flex;
@@ -177,4 +176,20 @@ body {
 .recent-workspace-remove:hover {
   background-color: #5a1d1d;
   color: #ffffff;
+}
+/*
+ * Chat Bridge notifications list each changed file on its own line. The
+ * workbench notification stylesheet collapses newlines unless the message
+ * element (and its height-measuring offset helper) preserve line breaks.
+ */
+.monaco-workbench
+  .notifications-list-container
+  .notification-list-item
+  .notification-list-item-message,
+.monaco-workbench
+  .notifications-list-container
+  .notification-list-item.expanded
+  .notification-list-item-message,
+.monaco-workbench .notifications-list-container .notification-offset-helper {
+  white-space: pre-line;
 }
