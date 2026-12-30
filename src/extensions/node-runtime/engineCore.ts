@@ -25,6 +25,9 @@ import { installFetchBase } from "./fetchBase.js";
 import { installProxyFetch } from "./proxyFetch.js";
 import { createOpfsWorkspaceFs } from "./opfsWorkspace.js";
 import { FsBrokerClient, createBrokerWorkspaceFs } from "./fsBrokerClient.js";
+import { installWorkspaceFetch } from "./workspaceFetch.js";
+import { decorateRuntimeProcess, installWorkspaceGlobals } from "./workspaceGlobals.js";
+import { createWorkspaceWorkerThreads } from "./workspaceWorkers.js";
 
 export type EngineCoreRunOptions = {
   mirrorRoot: FileSystemDirectoryHandle;
@@ -150,8 +153,7 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
     import("./workspace.js"),
   ]);
 
-  const broker =
-    options.fsBrokerSab != null ? new FsBrokerClient(options.fsBrokerSab) : undefined;
+  const broker = options.fsBrokerSab != null ? new FsBrokerClient(options.fsBrokerSab) : undefined;
   const reader =
     broker != null
       ? createBrokerWorkspaceFs(broker)
@@ -205,15 +207,17 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
     }
   }
 
-  const runtimeProcess = createProcess({
-    cwd: cwd.length === 0 ? "/" : `/${cwd}`,
-    env: {
-      NODE_ENV: "development",
-      ...options.env,
-    },
-    onStdout: stdout,
-    onStderr: stderr,
-  });
+  const runtimeProcess = decorateRuntimeProcess(
+    createProcess({
+      cwd: cwd.length === 0 ? "/" : `/${cwd}`,
+      env: {
+        NODE_ENV: "development",
+        ...options.env,
+      },
+      onStdout: stdout,
+      onStderr: stderr,
+    }),
+  );
 
   const stdin = (runtimeProcess as unknown as { stdin?: Record<PropertyKey, unknown> }).stdin;
 
@@ -223,10 +227,20 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
     };
   }
 
+  const runtimeEnv = {
+    NODE_ENV: "development",
+    ...options.env,
+  };
+  const workerThreads = await createWorkspaceWorkerThreads(options.mirrorRoot, runtimeEnv, {
+    prewarm: false,
+    brokerSab: options.fsBrokerSab,
+    writable: permissions.filesystem === "read-write",
+  });
   const loader = createModuleLoader({
     reader,
     runtimeFs,
     process: runtimeProcess,
+    workerThreads,
     onConsole: (method, args) => {
       const message = args.map(formatArgument).join(" ");
 
@@ -259,6 +273,10 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
   const proxyGuard =
     useProxy && options.proxyUrl != null ? installProxyFetch(options.proxyUrl) : undefined;
   const networkGuard = permissions.network === "blocked" ? blockNetworkAccess() : undefined;
+  const workspaceFetchGuard = installWorkspaceFetch({
+    readBytes: (path) => reader.readBytes(path),
+  });
+  const globalsGuard = installWorkspaceGlobals(runtimeProcess);
 
   if (useProxy) {
     log("[node] Network requests are routed through the configured proxy.");
@@ -312,6 +330,8 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
       /* Idle tracking is best-effort. */
     }
 
+    globalsGuard.restore();
+    workspaceFetchGuard.restore();
     networkGuard?.restore();
     proxyGuard?.restore();
     fetchBaseGuard?.restore();

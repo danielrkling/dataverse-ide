@@ -54,14 +54,22 @@ space-separated.
 
 1. Ensure a `package.json` exists at the workspace root (a minimal one is created if needed).
 2. Resolve the requested specs' full dependency closure against `https://registry.npmjs.org`
-   using semver matching.
-3. Download each tarball, gunzip/untar it, and write the files directly into
-   `node_modules`.
-4. Write resolved versions to `node_modules/.package-lock.json`.
+   using semver matching. Entries in `node_modules/.package-lock.json` are reused when
+   their locked version satisfies the requested range.
+3. Download each tarball, verify it against `dist.integrity` / `dist.shasum`, gunzip/untar
+   it, and write the files directly into `node_modules`.
+4. Write resolved versions, dependencies and integrity metadata to
+   `node_modules/.package-lock.json`.
 5. Save the requested roots as `^range` in the chosen `package.json` section.
 
 Installs are dependency-closure based, so shared transitive packages are installed once.
-Up to six packages are downloaded concurrently.
+Up to six packages are downloaded concurrently. Exact dependency versions take precedence
+over concurrently resolved peer ranges, so packages such as
+`@solidjs/compiler-wasm32-wasi` get their matching `@emnapi/runtime` version.
+Optional dependencies are filtered for the browser: `wasm32` packages (for example
+`@rolldown/binding-wasm32-wasi`) are installed, while native OS/CPU-specific optional
+packages are skipped. `oxfmt` currently publishes no wasm binding, so browser formatting
+coverage uses `@wasm-fmt/oxc_fmt` instead.
 
 ## Recipes
 

@@ -21,12 +21,25 @@ export type NodeWorkerRunMessage = {
   prefixConsole?: boolean;
 };
 
+export type NodeWasiWorkerRunMessage = {
+  type: "runWasi";
+  runId: number;
+  mirrorRoot: FileSystemDirectoryHandle;
+  fsBrokerSab?: SharedArrayBuffer;
+  modulePath: string;
+  cwd?: string;
+  argv?: string[];
+  env?: Record<string, string>;
+  level: NodePermissionLevel;
+};
+
 export type NodeWorkerCancelMessage = {
   type: "cancel";
   runId: number;
 };
 
-export type NodeWorkerIncoming = NodeWorkerRunMessage | NodeWorkerCancelMessage;
+export type NodeWorkerIncoming =
+  NodeWorkerRunMessage | NodeWasiWorkerRunMessage | NodeWorkerCancelMessage;
 
 export type NodeWorkerOutgoing =
   | { type: "stdout"; runId: number; data: string }

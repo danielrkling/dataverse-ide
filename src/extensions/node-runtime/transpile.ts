@@ -7,7 +7,13 @@
  * CommonJS-compatible.
  */
 
-const REQUIRE_CALL = /(?:^|[^\w$.])require\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
+/*
+ * Match `require("x")` and the common `__require("x")` alias emitted by
+ * createRequire(import.meta.url) in bundled packages. Missing optional
+ * specifiers are still ignored at collection time, so guarded native-binding
+ * probes keep working while resolvable packages are prefetched.
+ */
+const REQUIRE_CALL = /(?:^|[^\w$.])(?:__require|require)\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
 const DYNAMIC_IMPORT_CALL = /(?:^|[^\w$.])__dynamicImport\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
 
 function isIdentifierStart(char: string): boolean {
@@ -231,6 +237,8 @@ export type TranspiledModule = {
   code: string;
   /** esbuild source map for workspace files; undefined for dependencies. */
   map?: unknown;
+  /** True when the module uses top-level await and must run asynchronously. */
+  topLevelAwait?: boolean;
 };
 
 export async function transpileModule(path: string, source: string): Promise<TranspiledModule> {
@@ -243,10 +251,9 @@ export async function transpileModule(path: string, source: string): Promise<Tra
 
   const { transformForBundler } = await import("../esbuild/compiler.js");
 
-  const result = await transformForBundler({
+  const transformOptions = {
     filename: path,
     source: code,
-    format: "cjs",
     /*
      * Source maps for workspace files make runtime stack traces point at the
      * original TypeScript/JSX. Dependency paths are skipped: they are usually
@@ -265,12 +272,58 @@ export async function transpileModule(path: string, source: string): Promise<Tra
     supported: {
       "dynamic-import": false,
     },
-  });
-
-  return {
-    code: result.code,
-    map: result.map,
   };
+
+  try {
+    const result = await transformForBundler({
+      ...transformOptions,
+      format: "cjs",
+    });
+
+    return {
+      code: result.code,
+      map: result.map,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    if (!message.includes("Top-level await")) {
+      throw error;
+    }
+
+    /*
+     * esbuild cannot lower top-level await to CommonJS. Keep the module as
+     * ESM and let Babel perform the ESM-to-CJS import/export rewrite; the
+     * loader then executes this module through an async wrapper and awaits it
+     * at run()/dynamic import() sites. Package worker scripts such as
+     * napi-rs's wasi-worker.mjs rely on this.
+     */
+    const esm = await transformForBundler({
+      ...transformOptions,
+      format: "esm",
+    });
+    const babel = await import("@babel/core");
+    const commonjsModule = await import("@babel/plugin-transform-modules-commonjs");
+    const commonjsPlugin = (commonjsModule as { default?: unknown }).default ?? commonjsModule;
+    const transformed = babel.transformSync(esm.code, {
+      filename: path,
+      sourceType: "module",
+      configFile: false,
+      babelrc: false,
+      sourceMaps: false,
+      plugins: [commonjsPlugin as never],
+    });
+
+    if (transformed?.code == null) {
+      throw new Error(`Transpiling top-level await module '${path}' produced no output.`);
+    }
+
+    return {
+      code: transformed.code,
+      map: undefined,
+      topLevelAwait: true,
+    };
+  }
 }
 
 export function collectModuleSpecifiers(code: string): string[] {

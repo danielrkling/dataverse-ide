@@ -1,5 +1,6 @@
+import { verifyTarballIntegrity } from "./integrity.js";
 import { parsePackageSpec, Registry, type ResolvedPackage } from "./registry.js";
-import { resolveTree } from "./resolver.js";
+import { resolveTree, type LockedPackage } from "./resolver.js";
 import { gunzip, parseTar } from "./tarball.js";
 
 const CONCURRENCY = 6;
@@ -63,6 +64,61 @@ export function packageNodeSegments(packageName: string): string[] {
   return ["node_modules", ...packageName.split("/")];
 }
 
+async function readLockedPackages(
+  fs: InstallWorkspaceFs,
+  decoder: TextDecoder,
+): Promise<Map<string, LockedPackage>> {
+  const locked = new Map<string, LockedPackage>();
+  const bytes = await fs.readFile("node_modules/.package-lock.json").catch(() => undefined);
+
+  if (bytes == null) {
+    return locked;
+  }
+
+  try {
+    const parsed = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
+
+    for (const [name, rawEntry] of Object.entries(parsed)) {
+      if (rawEntry == null || typeof rawEntry !== "object") {
+        continue;
+      }
+
+      const entry = rawEntry as Record<string, unknown>;
+
+      if (
+        typeof entry.version !== "string" ||
+        typeof entry.resolved !== "string" ||
+        entry.dependencies == null ||
+        typeof entry.dependencies !== "object"
+      ) {
+        continue;
+      }
+
+      const dependencies: Record<string, string> = {};
+
+      for (const [dependencyName, range] of Object.entries(
+        entry.dependencies as Record<string, unknown>,
+      )) {
+        if (typeof range === "string") {
+          dependencies[dependencyName] = range;
+        }
+      }
+
+      locked.set(name, {
+        version: entry.version,
+        tarballUrl: entry.resolved,
+        dependencies,
+        ...(typeof entry.integrity === "string" ? { integrity: entry.integrity } : {}),
+        ...(typeof entry.shasum === "string" ? { shasum: entry.shasum } : {}),
+      });
+    }
+  } catch {
+    /* Ignore malformed lockfiles and resolve from the registry. */
+  }
+
+  return locked;
+}
+
 export async function installPackages(
   fs: InstallWorkspaceFs,
   options: DirectInstallOptions,
@@ -96,6 +152,7 @@ export async function installPackages(
   };
   const registry = new Registry();
   const roots = collectRoots(packageJson, options);
+  const locked = await readLockedPackages(fs, decoder);
 
   onProgress(`Resolving ${roots.length} root package${roots.length === 1 ? "" : "s"}...`);
 
@@ -105,7 +162,15 @@ export async function installPackages(
     await Promise.all(
       roots
         .slice(index, index + CONCURRENCY)
-        .map(([name, range]) => resolveTree(name, range, registry, { onProgress }, resolved)),
+        .map(([name, range]) =>
+          resolveTree(
+            name,
+            range,
+            registry,
+            { onProgress, locked, includeOptional: true },
+            resolved,
+          ),
+        ),
     );
   }
 
@@ -146,7 +211,12 @@ export async function installPackages(
       );
     }
 
-    const tarData = await gunzip(new Uint8Array(await response.arrayBuffer()));
+    const compressed = new Uint8Array(await response.arrayBuffer());
+    await verifyTarballIntegrity(compressed, {
+      integrity: pkg.integrity,
+      shasum: pkg.shasum,
+    });
+    const tarData = await gunzip(compressed);
     const dest = packageNodeSegments(pkg.name).join("/");
 
     for (const entry of parseTar(tarData)) {
@@ -188,10 +258,25 @@ export async function installPackages(
   }
 
   if (resolved.size > 0) {
-    const lockfile: Record<string, { version: string; resolved: string }> = {};
+    const lockfile: Record<
+      string,
+      {
+        version: string;
+        resolved: string;
+        dependencies: Record<string, string>;
+        integrity?: string;
+        shasum?: string;
+      }
+    > = {};
 
     for (const [name, pkg] of resolved) {
-      lockfile[name] = { version: pkg.version, resolved: pkg.tarballUrl };
+      lockfile[name] = {
+        version: pkg.version,
+        resolved: pkg.tarballUrl,
+        dependencies: pkg.dependencies,
+        ...(pkg.integrity != null ? { integrity: pkg.integrity } : {}),
+        ...(pkg.shasum != null ? { shasum: pkg.shasum } : {}),
+      };
     }
 
     await writeText("node_modules/.package-lock.json", `${JSON.stringify(lockfile, null, 2)}\n`);

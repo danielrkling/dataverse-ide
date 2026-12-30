@@ -22,10 +22,14 @@
     "test:ai-chat": "tsx tests/aiChatClient.sanity.mts && tsx tests/aiChatHarness.sanity.mts && tsx tests/aiChatTools.sanity.mts && tsx tests/aiChatUsage.sanity.mts",
     "test:proxy": "tsx tests/proxy.sanity.mts",
     "test:mirror": "tsx tests/mirrorSync.sanity.mts && tsx tests/gitVscodeHandle.sanity.mts",
-    "test:fs-broker": "tsx tests/fsBroker.sanity.mts"
+    "test:fs-broker": "tsx tests/fsBroker.sanity.mts",
+    "test:wasi": "tsx tests/wasi.sanity.mts && tsx tests/wasiRunner.sanity.mts",
+    "test:npm-integrity": "tsx tests/npmIntegrity.sanity.mts",
+    "test:browser-wasm": "tsx tests/browserWasm.e2e.mts"
   },
   "dependencies": {
     "@babel/core": "^7.29.7",
+    "@babel/plugin-transform-modules-commonjs": "^7.29.7",
     "@babel/preset-typescript": "^7.29.7",
     "@codingame/monaco-vscode-api": "^38.0.4",
     "@codingame/monaco-vscode-bulk-edit-service-override": "^38.0.4",
@@ -130,6 +134,7 @@
     "@types/semver": "^7.8.0",
     "@types/vscode": "^1.102.0",
     "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
     "prettier": "^3.9.10",
     "tsx": "^4.23.15",
     "typescript": "^5.6.0",

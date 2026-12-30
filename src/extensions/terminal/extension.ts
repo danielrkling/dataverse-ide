@@ -138,6 +138,7 @@ export default {
           "open",
           "code",
           "node",
+          "wasm",
           "npm",
           "npx",
           ...getTerminalCommandContributions().map((command) => command.name),

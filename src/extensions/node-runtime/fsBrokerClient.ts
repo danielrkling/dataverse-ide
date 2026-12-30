@@ -8,6 +8,7 @@
 
 import {
   BROKER_CHUNK_BYTES,
+  BROKER_IDX_CLIENT_LOCK,
   BROKER_IDX_STATUS,
   BROKER_READDIR_PAGE,
   BROKER_STATUS_ERROR,
@@ -49,41 +50,39 @@ export class FsBrokerClient {
       throw this.broken;
     }
 
-    if (Atomics.load(this.control, BROKER_IDX_STATUS) !== BROKER_STATUS_IDLE) {
-      const error = new Error("Filesystem broker is not idle; the previous call did not finish.");
-      this.broken = error;
-      throw error;
-    }
-
-    writeBrokerRequestFrame(this.control, this.data, header, payload);
-    Atomics.store(this.control, BROKER_IDX_STATUS, BROKER_STATUS_REQUEST);
-    Atomics.notify(this.control, BROKER_IDX_STATUS);
-
     const deadline = Date.now() + BROKER_TIMEOUT_MS;
-    let status = Atomics.load(this.control, BROKER_IDX_STATUS);
 
-    while (status === BROKER_STATUS_REQUEST) {
+    /* Wait for exclusive ownership of the shared frame buffer. */
+    while (Atomics.compareExchange(this.control, BROKER_IDX_CLIENT_LOCK, 0, 1) !== 0) {
       const remaining = deadline - Date.now();
 
       if (remaining <= 0) {
-        const error = new Error(
-          `Filesystem broker timed out after ${BROKER_TIMEOUT_MS}ms during "${header.op}".`,
-        );
+        throw new Error(`Filesystem broker lock timed out during "${header.op}".`);
+      }
+
+      Atomics.wait(this.control, BROKER_IDX_CLIENT_LOCK, 1, remaining);
+    }
+
+    try {
+      let status = Atomics.load(this.control, BROKER_IDX_STATUS);
+
+      /* The previous owner releases the lock after resetting status to idle. */
+      if (status !== BROKER_STATUS_IDLE) {
+        const error = new Error("Filesystem broker is not idle; the previous call did not finish.");
         this.broken = error;
         throw error;
       }
 
-      const result = Atomics.wait(
-        this.control,
-        BROKER_IDX_STATUS,
-        BROKER_STATUS_REQUEST,
-        remaining,
-      );
+      writeBrokerRequestFrame(this.control, this.data, header, payload);
+      Atomics.store(this.control, BROKER_IDX_STATUS, BROKER_STATUS_REQUEST);
+      Atomics.notify(this.control, BROKER_IDX_STATUS);
 
-      if (result === "timed-out") {
-        status = Atomics.load(this.control, BROKER_IDX_STATUS);
+      status = Atomics.load(this.control, BROKER_IDX_STATUS);
 
-        if (status === BROKER_STATUS_REQUEST) {
+      while (status === BROKER_STATUS_REQUEST) {
+        const remaining = deadline - Date.now();
+
+        if (remaining <= 0) {
           const error = new Error(
             `Filesystem broker timed out after ${BROKER_TIMEOUT_MS}ms during "${header.op}".`,
           );
@@ -91,48 +90,70 @@ export class FsBrokerClient {
           throw error;
         }
 
-        break;
+        const result = Atomics.wait(
+          this.control,
+          BROKER_IDX_STATUS,
+          BROKER_STATUS_REQUEST,
+          remaining,
+        );
+
+        if (result === "timed-out") {
+          status = Atomics.load(this.control, BROKER_IDX_STATUS);
+
+          if (status === BROKER_STATUS_REQUEST) {
+            const error = new Error(
+              `Filesystem broker timed out after ${BROKER_TIMEOUT_MS}ms during "${header.op}".`,
+            );
+            this.broken = error;
+            throw error;
+          }
+
+          break;
+        }
+
+        status = Atomics.load(this.control, BROKER_IDX_STATUS);
       }
 
-      status = Atomics.load(this.control, BROKER_IDX_STATUS);
-    }
+      let response: CallResult | undefined;
+      let failure: unknown;
+      let errorInfo: FsBrokerErrorInfo | undefined;
 
-    let response: CallResult | undefined;
-    let failure: unknown;
-    let errorInfo: FsBrokerErrorInfo | undefined;
+      try {
+        response = readBrokerResponseFrame(this.control, this.data);
+      } catch (error) {
+        failure = error;
+      } finally {
+        /* Release the buffer only after the response has been copied out. */
+        Atomics.store(this.control, BROKER_IDX_STATUS, BROKER_STATUS_IDLE);
+        Atomics.notify(this.control, BROKER_IDX_STATUS);
+      }
 
-    try {
-      response = readBrokerResponseFrame(this.control, this.data);
-    } catch (error) {
-      failure = error;
+      if (failure != null) {
+        throw failure;
+      }
+
+      if (status !== BROKER_STATUS_RESPONSE && status !== BROKER_STATUS_ERROR) {
+        const error = new Error(`Filesystem broker returned unexpected status ${status}.`);
+        this.broken = error;
+        throw error;
+      }
+
+      const frame = response as CallResult;
+
+      if (frame.header.ok !== true) {
+        errorInfo = frame.header.error as FsBrokerErrorInfo | undefined;
+        throw deserializeBrokerError(errorInfo ?? { message: "Filesystem broker failed." });
+      }
+
+      if (status === BROKER_STATUS_ERROR) {
+        throw deserializeBrokerError({ message: "Filesystem broker reported an error." });
+      }
+
+      return frame;
     } finally {
-      /* Release the buffer only after the response has been copied out. */
-      Atomics.store(this.control, BROKER_IDX_STATUS, BROKER_STATUS_IDLE);
-      Atomics.notify(this.control, BROKER_IDX_STATUS);
+      Atomics.store(this.control, BROKER_IDX_CLIENT_LOCK, 0);
+      Atomics.notify(this.control, BROKER_IDX_CLIENT_LOCK);
     }
-
-    if (failure != null) {
-      throw failure;
-    }
-
-    if (status !== BROKER_STATUS_RESPONSE && status !== BROKER_STATUS_ERROR) {
-      const error = new Error(`Filesystem broker returned unexpected status ${status}.`);
-      this.broken = error;
-      throw error;
-    }
-
-    const frame = response as CallResult;
-
-    if (frame.header.ok !== true) {
-      errorInfo = frame.header.error as FsBrokerErrorInfo | undefined;
-      throw deserializeBrokerError(errorInfo ?? { message: "Filesystem broker failed." });
-    }
-
-    if (status === BROKER_STATUS_ERROR) {
-      throw deserializeBrokerError({ message: "Filesystem broker reported an error." });
-    }
-
-    return frame;
   }
 
   stat(path: string): FsBrokerStat | undefined {

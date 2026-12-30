@@ -12,9 +12,11 @@ import { createWatchStatus } from "../watchStatus.js";
 
 import {
   ESBUILD_DEFAULT_CONFIG,
-  configFilePath,
+  ESBUILD_SCRIPT_CONFIG_CANDIDATES,
   configRelativePathFor,
-  readEsbuildConfig,
+  isEsbuildScriptConfigPath,
+  parseEsbuildConfigObject,
+  readEsbuildConfigAtPath,
   updateEsbuildConfig,
   type EsbuildConfig,
 } from "./config.js";
@@ -56,6 +58,14 @@ function getAutoStartWatchSetting(vscode: typeof vscodeType): boolean {
   return vscode.workspace
     .getConfiguration(CONFIG_SECTION, null)
     .get<boolean>("autoStartWatch", false);
+}
+
+function getTimeoutSetting(vscode: typeof vscodeType): number {
+  const value = vscode.workspace
+    .getConfiguration(CONFIG_SECTION, null)
+    .get<number>("timeoutMs", 120_000);
+
+  return Number.isFinite(value) && value >= 1000 ? Math.floor(value) : 120_000;
 }
 
 function normalizeEntryPath(path: string): string {
@@ -284,6 +294,11 @@ export default {
     const { vscode, outputChannel } = context;
 
     let currentConfig: EsbuildConfig = ESBUILD_DEFAULT_CONFIG;
+    let activeConfigPath = configRelativePathFor(vscode, context.workspaceRootUri);
+    let activeConfigKind: "json" | "script" = "json";
+    let activeScriptConfigToken: string | undefined;
+    let activePluginBaseDir = "";
+    let pluginGeneration = 0;
     let watcher: EsbuildWatcher | undefined;
     let watchEnabled = false;
     let lastOutputPaths: string[] = [];
@@ -291,12 +306,87 @@ export default {
     let lastStatus: "idle" | "building" | "ok" | "error" = "idle";
     let lastMessage = "No build run yet.";
 
-    async function reloadConfigFromDisk(): Promise<void> {
-      const loaded = await readEsbuildConfig(vscode, context.workspaceRootUri);
+    function configUri(relativePath: string): vscodeType.Uri {
+      return vscode.Uri.joinPath(
+        context.workspaceRootUri,
+        ...relativePath.split("/").filter((segment) => segment.length > 0),
+      );
+    }
 
+    function configDirname(relativePath: string): string {
+      const slash = relativePath.lastIndexOf("/");
+
+      return slash < 0 ? "" : relativePath.slice(0, slash);
+    }
+
+    async function fileExists(relativePath: string): Promise<boolean> {
+      try {
+        await vscode.workspace.fs.stat(configUri(relativePath));
+
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    /*
+     * Explicit configPath values are honored as-is. When the default JSON
+     * file is missing, probe the script config names next to it so users can
+     * drop in esbuild.config.ts / .js without changing settings.
+     */
+    async function resolveActiveConfigPath(): Promise<string> {
+      const configured = configRelativePathFor(vscode, context.workspaceRootUri);
+      const isDefault = configured === "esbuild.config.json";
+
+      if (!isDefault || isEsbuildScriptConfigPath(configured)) {
+        return configured;
+      }
+
+      if (await fileExists(configured)) {
+        return configured;
+      }
+
+      for (const candidate of ESBUILD_SCRIPT_CONFIG_CANDIDATES) {
+        if (await fileExists(candidate)) {
+          return candidate;
+        }
+      }
+
+      return configured;
+    }
+
+    async function reloadConfigFromDisk(
+      forceReload = false,
+    ): Promise<{ config: EsbuildConfig; path: string; pluginNames: string[] }> {
+      const path = await resolveActiveConfigPath();
+
+      if (forceReload) {
+        pluginGeneration += 1;
+      }
+
+      activeConfigPath = path;
+      activePluginBaseDir = configDirname(path);
+
+      if (isEsbuildScriptConfigPath(path)) {
+        const loaded = await runner.loadScriptConfig(path, { force: forceReload });
+        const config = parseEsbuildConfigObject(loaded.config, path);
+
+        activeConfigKind = "script";
+        activeScriptConfigToken = loaded.token;
+        currentConfig = config;
+        notifyStatus();
+
+        return { config, path, pluginNames: loaded.pluginNames };
+      }
+
+      const loaded = await readEsbuildConfigAtPath(vscode, context.workspaceRootUri, path);
+
+      activeConfigKind = "json";
+      activeScriptConfigToken = undefined;
       currentConfig = loaded.config;
-
       notifyStatus();
+
+      return { config: loaded.config, path, pluginNames: [] };
     }
 
     await contributeExtensionManifest({
@@ -357,7 +447,7 @@ export default {
             default: "esbuild.config.json",
             scope: "window",
             description:
-              "Workspace-relative path of the esbuild build settings file. Example: config/esbuild.config.json.",
+              "Workspace-relative path of the esbuild build settings file. Supports .json and executable .ts/.js configs (for example esbuild.config.ts). When the default esbuild.config.json is missing, esbuild.config.ts/.js variants are auto-detected.",
           },
 
           "dataverseIde.esbuild.autoStartWatch": {
@@ -366,6 +456,15 @@ export default {
             scope: "window",
             description:
               "Automatically start esbuild watch mode on activation. Watch state is runtime-only; changing this setting does not persist to esbuild.config.json.",
+          },
+
+          "dataverseIde.esbuild.timeoutMs": {
+            type: "number",
+            default: 120000,
+            minimum: 1000,
+            scope: "window",
+            description:
+              "Maximum time in milliseconds for a build or transform before the compiler worker is terminated and restarted. Config loads use at most 20 seconds.",
           },
 
           /*
@@ -385,7 +484,11 @@ export default {
       readme: true,
     });
 
-    const runner = new EsbuildBuildRunner(vscode, context.workspaceRootUri, outputChannel);
+    const timeoutMs = getTimeoutSetting(vscode);
+    const runner = new EsbuildBuildRunner(vscode, context.workspaceRootUri, outputChannel, {
+      buildTimeoutMs: timeoutMs,
+      configTimeoutMs: Math.min(timeoutMs, 20_000),
+    });
 
     outputChannel.appendLine(
       "[esbuild] extension activated (main-thread compiler, direct workspace filesystem reads).",
@@ -430,7 +533,13 @@ export default {
       watchStatus.update();
     }
 
-    await reloadConfigFromDisk();
+    try {
+      await reloadConfigFromDisk();
+    } catch (error) {
+      outputChannel.appendLine(
+        `[esbuild] config load failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
 
     setWatchRuntimeEnabled(getAutoStartWatchSetting(vscode));
 
@@ -616,6 +725,15 @@ export default {
           outExtension: config.outExtension,
           allowOverwrite: config.allowOverwrite,
           solid: config.solid,
+          ...(activeScriptConfigToken != null
+            ? { scriptConfigToken: activeScriptConfigToken, pluginGeneration }
+            : config.plugins.length > 0
+              ? {
+                  plugins: config.plugins,
+                  pluginBaseDir: activePluginBaseDir,
+                  pluginGeneration,
+                }
+              : {}),
         });
 
         const compileMs = performance.now() - compileStarted;
@@ -745,7 +863,7 @@ export default {
         outDir: () => outDirForConfig(currentConfig),
         outputPaths: () => lastOutputPaths,
         entries: () => currentConfig.entryPoints,
-        configPath: () => configRelativePathFor(vscode, context.workspaceRootUri),
+        configPath: () => activeConfigPath,
         buildOnChange: true,
         watchFileSystem: true,
         getDependencies: () => runner.dependencies,
@@ -848,11 +966,17 @@ export default {
     const buildConfiguredEntryCommand = vscode.commands.registerCommand(
       "dataverseIde.esbuild.buildConfigured",
       async () => {
-        const { config } = await readEsbuildConfig(vscode, context.workspaceRootUri);
+        try {
+          const { config } = await reloadConfigFromDisk();
 
-        currentConfig = config;
+          await runBuild(config.entryPoints);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
 
-        await runBuild(config.entryPoints);
+          outputChannel.appendLine(`[esbuild] ${message}`);
+          outputChannel.show(true);
+          await vscode.window.showErrorMessage(`[esbuild] ${message}`);
+        }
       },
     );
 
@@ -909,12 +1033,37 @@ export default {
     const openConfigCommand = vscode.commands.registerCommand(
       "dataverseIde.esbuild.openConfig",
       async () => {
-        const uri = configFilePath(vscode, context.workspaceRootUri);
+        const path = await resolveActiveConfigPath();
+
+        activeConfigPath = path;
+        const uri = configUri(path);
 
         try {
           await vscode.workspace.fs.stat(uri);
         } catch {
-          await updateEsbuildConfig(vscode, context.workspaceRootUri, {});
+          if (isEsbuildScriptConfigPath(path)) {
+            const segments = path.split("/").filter((segment) => segment.length > 0);
+            const parent = vscode.Uri.joinPath(context.workspaceRootUri, ...segments.slice(0, -1));
+
+            if (segments.length > 1) {
+              await ensureWorkspaceDirectory(vscode, parent);
+            }
+
+            const starter = {
+              entryPoints: ESBUILD_DEFAULT_CONFIG.entryPoints,
+              outdir: ESBUILD_DEFAULT_CONFIG.outdir,
+              format: ESBUILD_DEFAULT_CONFIG.format,
+              bundle: ESBUILD_DEFAULT_CONFIG.bundle,
+              plugins: [],
+            };
+
+            await vscode.workspace.fs.writeFile(
+              uri,
+              new TextEncoder().encode(`export default ${JSON.stringify(starter, null, 2)};\n`),
+            );
+          } else {
+            await updateEsbuildConfig(vscode, context.workspaceRootUri, {});
+          }
         }
 
         await vscode.window.showTextDocument(uri);
@@ -931,6 +1080,14 @@ export default {
     const configureSolidCommand = vscode.commands.registerCommand(
       "dataverseIde.esbuild.configureSolid",
       async () => {
+        if (activeConfigKind === "script") {
+          await vscode.window.showInformationMessage(
+            `esbuild: edit ${activeConfigPath} directly to configure plugins/compilers.`,
+          );
+
+          return;
+        }
+
         const modes: {
           value: EsbuildConfig["solid"];
           label: string;
@@ -977,9 +1134,22 @@ export default {
     const reloadConfigCommand = vscode.commands.registerCommand(
       "dataverseIde.esbuild.reloadConfig",
       async () => {
-        await reloadConfigFromDisk();
+        try {
+          const loaded = await reloadConfigFromDisk(true);
 
-        await vscode.window.showInformationMessage("esbuild configuration reloaded.");
+          outputChannel.appendLine(
+            loaded.pluginNames.length > 0
+              ? `[esbuild] loaded ${loaded.path} with plugins: ${loaded.pluginNames.join(", ")}`
+              : `[esbuild] loaded ${loaded.path}`,
+          );
+
+          await vscode.window.showInformationMessage("esbuild configuration reloaded.");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+
+          outputChannel.appendLine(`[esbuild] ${message}`);
+          await vscode.window.showErrorMessage(`[esbuild] ${message}`);
+        }
       },
     );
 
@@ -1085,7 +1255,7 @@ Supported esbuild flags (https://esbuild.github.io/api/):
             return { stdout: ESBUILD_TERMINAL_HELP, stderr: "", exitCode: 0 };
           }
 
-          const { config } = await readEsbuildConfig(vscode, context.workspaceRootUri);
+          const { config } = await reloadConfigFromDisk();
           const entries = normalizeEntryPaths(
             parsed.entries.length > 0 ? parsed.entries : config.entryPoints,
           );

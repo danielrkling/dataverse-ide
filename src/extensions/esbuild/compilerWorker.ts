@@ -3,6 +3,7 @@
 import {
   EsbuildBuildSession,
   runTransform,
+  withVirtualFiles,
   type BuildResponse,
   type WorkspaceReader,
   type WorkspaceEntryKind,
@@ -13,7 +14,11 @@ import { lookupHandleEntry } from "../../workspace/handleFs.js";
 import { normalizePath } from "../shared/packageResolver.js";
 
 type CompilerWorkerIncoming =
-  | { type: "init"; mirrorRoot: FileSystemDirectoryHandle }
+  | {
+      type: "init";
+      mirrorRoot: FileSystemDirectoryHandle;
+      fsBrokerSab?: SharedArrayBuffer;
+    }
   | {
       type: "build";
       id: number;
@@ -23,6 +28,13 @@ type CompilerWorkerIncoming =
       type: "transform";
       id: number;
       input: TransformRequestInput;
+    }
+  | {
+      type: "loadConfig";
+      id: number;
+      path: string;
+      virtualFiles?: Record<string, string>;
+      force?: boolean;
     };
 
 type CompilerWorkerOutgoing =
@@ -38,11 +50,26 @@ type CompilerWorkerOutgoing =
       id: number;
       ok: false;
       error: string;
+    }
+  | {
+      type: "configResponse";
+      id: number;
+      ok: true;
+      token: string;
+      config: Record<string, unknown>;
+      pluginNames: string[];
+    }
+  | {
+      type: "configResponse";
+      id: number;
+      ok: false;
+      error: string;
     };
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 
 let mirrorRoot: FileSystemDirectoryHandle | undefined;
+let fsBrokerSab: SharedArrayBuffer | undefined;
 const buildSession = new EsbuildBuildSession();
 
 function post(message: CompilerWorkerOutgoing): void {
@@ -97,6 +124,7 @@ function createHandleWorkspaceReader(root: FileSystemDirectoryHandle): Workspace
 
   return {
     stats,
+    rootHandle: root,
 
     readBytes,
 
@@ -165,22 +193,62 @@ scope.addEventListener("message", (event: MessageEvent<CompilerWorkerIncoming>) 
 
   if (message.type === "init") {
     mirrorRoot = message.mirrorRoot;
+    fsBrokerSab = message.fsBrokerSab;
     return;
   }
 
   void (async () => {
     if (mirrorRoot == null) {
-      post({
-        type: "response",
-        id: message.id,
-        ok: false,
-        error: "Compiler worker not initialized.",
-      });
+      if (message.type === "loadConfig") {
+        post({
+          type: "configResponse",
+          id: message.id,
+          ok: false,
+          error: "Compiler worker not initialized.",
+        });
+      } else {
+        post({
+          type: "response",
+          id: message.id,
+          ok: false,
+          error: "Compiler worker not initialized.",
+        });
+      }
       return;
     }
 
     try {
+      if (message.type === "loadConfig") {
+        const workspace = withVirtualFiles(
+          createHandleWorkspaceReader(mirrorRoot),
+          message.virtualFiles,
+        );
+        const pluginsModule = await import("./workspacePlugins.js");
+
+        pluginsModule.setWorkspacePluginBrokerSab(fsBrokerSab);
+
+        const result = await pluginsModule.loadWorkspaceScriptConfig(message.path, workspace, {
+          force: message.force === true,
+        });
+
+        post({
+          type: "configResponse",
+          id: message.id,
+          ok: true,
+          token: result.token,
+          config: result.config,
+          pluginNames: result.pluginNames,
+        });
+        return;
+      }
+
       if (message.type === "build") {
+        if (message.input.plugins != null || message.input.scriptConfigToken != null) {
+          const pluginsModule = await import("./workspacePlugins.js");
+
+          pluginsModule.setWorkspacePluginBrokerSab(fsBrokerSab);
+        }
+
         const workspace = createHandleWorkspaceReader(mirrorRoot);
         const response = await buildSession.build({
           id: message.id,
@@ -209,12 +277,23 @@ scope.addEventListener("message", (event: MessageEvent<CompilerWorkerIncoming>) 
         post({ type: "response", id: message.id, ok: true, response });
       }
     } catch (error) {
-      post({
-        type: "response",
-        id: message.id,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const errorMessage = error instanceof Error ? error.message : String(error);
+
+      if (message.type === "loadConfig") {
+        post({
+          type: "configResponse",
+          id: message.id,
+          ok: false,
+          error: errorMessage,
+        });
+      } else {
+        post({
+          type: "response",
+          id: message.id,
+          ok: false,
+          error: errorMessage,
+        });
+      }
     }
   })();
 });

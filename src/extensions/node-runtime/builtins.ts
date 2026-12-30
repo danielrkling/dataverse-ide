@@ -7,7 +7,7 @@
  */
 
 import {
-  assert as assertShim,
+  assert as assertNamespace,
   chokidar as chokidarShim,
   esbuild as esbuildShim,
   events as eventsShim,
@@ -29,10 +29,21 @@ import {
 
 import type { Process } from "almostnode";
 
+import type { RuntimeFs } from "./fsShim.js";
+import { createWasiModule } from "./wasi.js";
+
 import { Buffer } from "buffer";
 import * as bufferShim from "buffer";
 
 import * as zlibShim from "../../stubs/zlibShim.js";
+
+/*
+ * almostnode re-exports `assert` as a module namespace object, while Node's
+ * assert module is a callable function (with methods). Unwrap the callable so
+ * `require("assert")(condition)` and Babel's assert helper work.
+ */
+const assertShim = ((assertNamespace as unknown as { assert?: unknown }).assert ??
+  assertNamespace) as Record<string, unknown>;
 
 export type RequireFunction = ((id: string) => unknown) & {
   resolve: (id: string) => string;
@@ -54,7 +65,9 @@ export type BuiltinOptions = {
   process: Process;
   fs: Record<string, unknown>;
   fsPromises: Record<string, unknown>;
+  runtimeFs: RuntimeFs;
   createRequireAt: (filename: string) => RequireFunction;
+  workerThreads?: Record<string, unknown>;
   onConsole?: (method: string, args: unknown[]) => void;
 };
 
@@ -721,6 +734,15 @@ export function createBuiltins(options: BuiltinOptions): Builtins {
   };
 
   const timers = createTimersShim();
+  const utilModule = {
+    ...utilShim,
+    /*
+     * almostnode's util shim does not implement styleText; packages such as
+     * rolldown call it while building option descriptions. Plain text is a
+     * safe fallback when ANSI styling is unnecessary.
+     */
+    styleText: (_format: string | string[], text: string) => text,
+  };
 
   const modules: Record<string, unknown> = {
     fs: options.fs,
@@ -735,7 +757,7 @@ export function createBuiltins(options: BuiltinOptions): Builtins {
     buffer: { ...bufferShim, default: bufferShim },
     url: urlShim,
     querystring: querystringShim,
-    util: utilShim,
+    util: utilModule,
     "util/types": utilShim.types,
     http: httpShim,
     https: createHttpsShim(),
@@ -751,7 +773,7 @@ export function createBuiltins(options: BuiltinOptions): Builtins {
     "assert/strict": assertShim,
     module: moduleBuiltin,
     perf_hooks: perfHooksShim,
-    worker_threads: workerThreadsShim,
+    worker_threads: options.workerThreads ?? workerThreadsShim,
     timers,
     "timers/promises": {
       setTimeout: (milliseconds: number) =>
@@ -775,6 +797,7 @@ export function createBuiltins(options: BuiltinOptions): Builtins {
     vm: createVmShim(),
     readline: readlineShim,
     "readline/promises": readlineShim,
+    wasi: createWasiModule(options.runtimeFs, options.process),
     v8: v8Shim,
     chokidar: chokidarShim,
     ws: wsShim,
@@ -783,7 +806,7 @@ export function createBuiltins(options: BuiltinOptions): Builtins {
     esbuild: esbuildShim,
     rollup: rollupShim,
     constants: {},
-    sys: utilShim,
+    sys: utilModule,
   };
 
   function normalize(id: string): string {

@@ -5,6 +5,7 @@
  *
  *   npx esbuild tests/nodeRuntime.sanity.mts --bundle --platform=node \
  *     --format=esm --external:almostnode --external:esbuild \
+ *     --external:@babel/core --external:@babel/plugin-transform-modules-commonjs \
  *     --alias:esbuild-wasm=./tests/esbuildNativeShim.mjs \
  *     --alias:virtual:esbuild-wasm-gzip-url=./tests/esbuildWasmBinaryMock.mjs \
  *     --outfile=.tmp-node-v2-sanity.mjs
@@ -322,6 +323,24 @@ const legacyExports = (await legacyLoader.run("src/legacy.ts")) as {
 };
 
 assert.equal((await legacyExports.loaded).value, "legacy-ok");
+
+/*
+ * Package worker scripts (for example napi-rs wasi-worker.mjs) use top-level
+ * await. The loader executes such entries through an async wrapper.
+ */
+await writeFile(
+  join(root, "src", "tla-entry.mjs"),
+  'const value = await Promise.resolve("tla-ok");\nexport const result = value;\n',
+);
+
+const tlaLoader = createModuleLoader({
+  reader,
+  runtimeFs: createRuntimeFs({ reader, cwd: "/" }),
+  process: createProcess({ cwd: "/", onStdout: () => {}, onStderr: () => {} }),
+  onConsole: () => {},
+});
+const tlaExports = (await tlaLoader.run("src/tla-entry.mjs")) as { result: string };
+assert.equal(tlaExports.result, "tla-ok");
 
 await rm(root, { recursive: true, force: true });
 

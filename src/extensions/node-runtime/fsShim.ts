@@ -76,6 +76,12 @@ export type RuntimeFs = {
   preload: (paths: string[], options?: PreloadOptions) => Promise<PreloadResult>;
   waitForIdle: () => Promise<void>;
   flush: () => Promise<FlushResult>;
+  /**
+   * Drop cached file/directory state so the next sync call re-hydrates from
+   * the current WorkspaceFs reader. Used by persistent hosts (build plugins)
+   * whose reader can change between runs.
+   */
+  reset: () => void;
 };
 
 const DIRECTORY = 2;
@@ -760,8 +766,8 @@ export function createRuntimeFs(options: {
       const entries = broker.readDirectory(path);
 
       if (typeof options === "object" && options?.withFileTypes === true) {
-        return entries.map(([name, type]) =>
-          new RuntimeDirent(name, type === DIRECTORY, type !== DIRECTORY),
+        return entries.map(
+          ([name, type]) => new RuntimeDirent(name, type === DIRECTORY, type !== DIRECTORY),
         );
       }
 
@@ -1458,10 +1464,7 @@ export function createRuntimeFs(options: {
       assertWritable(path, "mkdir");
 
       if (broker != null) {
-        broker.createDirectory(
-          path,
-          typeof options === "object" && options?.recursive === true,
-        );
+        broker.createDirectory(path, typeof options === "object" && options?.recursive === true);
         return;
       }
 
@@ -1937,6 +1940,18 @@ export function createRuntimeFs(options: {
     return { applied, errors, changed };
   }
 
+  function reset(): void {
+    files.clear();
+    stats.clear();
+    directories.clear();
+    hydratedDirectories.clear();
+    absent.clear();
+    deleted.clear();
+    overlay.length = 0;
+    changedPaths.clear();
+    descriptors.clear();
+  }
+
   return {
     fs,
     promises,
@@ -1944,5 +1959,6 @@ export function createRuntimeFs(options: {
     preload,
     waitForIdle,
     flush,
+    reset,
   };
 }

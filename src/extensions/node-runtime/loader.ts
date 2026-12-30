@@ -15,7 +15,7 @@ import type { Process } from "almostnode";
 
 import { Buffer } from "buffer";
 
-import { hasFileExtension, parseJsonSafe } from "../shared/packageResolver.js";
+import { hasFileExtension, parseJsonSafe, splitPackageSpec } from "../shared/packageResolver.js";
 import { createPackageResolver } from "../shared/workspaceResolver.js";
 
 import { createBuiltins, type Builtins, type RequireFunction } from "./builtins.js";
@@ -68,6 +68,78 @@ function createModuleFunctionConstructor(dynamicImport: DynamicImport): typeof F
       return createBoundFunction(args, dynamicImport);
     },
   }) as typeof Function;
+}
+
+/*
+ * NAPI-RS wasm packages default `asyncWorkPoolSize` to 4, which makes emnapi
+ * try to spawn worker_threads for async NAPI work. The workspace runtime is
+ * single-threaded (worker_threads is a stub), so force emnapi's built-in
+ * setImmediate-based async-work queue instead. This lets packages such as
+ * @tailwindcss/oxide run NAPI async work without deadlocking on a missing
+ * worker.
+ */
+function isEmnapiCoreModule(path: string): boolean {
+  return /(?:^|\/)@emnapi\/core\/dist\/emnapi-core\.[^/]+$/i.test(path);
+}
+
+function forceSingleThreadNapiOptions(options: unknown): Record<string, unknown> {
+  return {
+    ...(options != null && typeof options === "object" ? (options as Record<string, unknown>) : {}),
+    asyncWorkPoolSize: 0,
+  };
+}
+
+function wrapEmnapiCoreExports(exportsValue: unknown): unknown {
+  if (exportsValue == null || typeof exportsValue !== "object") {
+    return exportsValue;
+  }
+
+  const record = exportsValue as Record<string, unknown>;
+
+  if (record.__dataverseSingleThreadNapi === true) {
+    return exportsValue;
+  }
+
+  const optionsIndices: Record<string, number> = {
+    createNapiModule: 0,
+    instantiateNapiModule: 1,
+    instantiateNapiModuleSync: 1,
+    loadNapiModule: 2,
+    loadNapiModuleSync: 2,
+  };
+  const wrapped: Record<string, unknown> = {};
+
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (key === "__dataverseSingleThreadNapi") {
+      continue;
+    }
+
+    const value = record[key];
+
+    if (key in optionsIndices && typeof value === "function") {
+      const optionsIndex = optionsIndices[key];
+      const original = value as (...args: unknown[]) => unknown;
+
+      wrapped[key] = function (this: unknown, ...args: unknown[]): unknown {
+        args[optionsIndex] = forceSingleThreadNapiOptions(args[optionsIndex]);
+        return original.apply(this, args);
+      };
+    } else {
+      wrapped[key] = value;
+    }
+  }
+
+  try {
+    Object.defineProperty(wrapped, "__dataverseSingleThreadNapi", {
+      configurable: true,
+      enumerable: false,
+      value: true,
+    });
+  } catch {
+    /* ignore */
+  }
+
+  return wrapped;
 }
 
 const COMPANION_EXTENSIONS = [
@@ -123,6 +195,7 @@ type ModuleRecord = {
   code: string;
   map?: unknown;
   json: boolean;
+  async?: boolean;
 };
 
 type RuntimeModule = {
@@ -166,16 +239,20 @@ export function createModuleLoader(options: {
   reader: WorkspaceFs;
   runtimeFs: RuntimeFs;
   process: Process;
+  workerThreads?: Record<string, unknown>;
+  globalObject?: typeof globalThis;
   onConsole?: (method: string, args: unknown[]) => void;
   onRetry?: (message: string) => void;
 }): ModuleLoader {
   const { reader, runtimeFs, process } = options;
+  const moduleGlobal = options.globalObject ?? globalThis;
 
   const sourceCache = new Map<string, string | null>();
   const collected = new Map<string, ModuleRecord>();
   const collecting = new Set<string>();
   const resolutions = new Map<string, string | null>();
   const moduleCache: Record<string, RuntimeModule> = {};
+  const pendingAsyncModules = new Map<string, Promise<RuntimeModule>>();
 
   const packageResolver = createPackageResolver(reader);
 
@@ -299,7 +376,7 @@ export function createModuleLoader(options: {
       throw new Error(`Unsupported module URL: ${specifier}`);
     }
 
-    const resolved = await packageResolver.resolveBareImport(specifier);
+    const resolved = await packageResolver.resolveBareImport(specifier, fromDir);
 
     return resolved;
   }
@@ -357,12 +434,14 @@ export function createModuleLoader(options: {
 
       let code: string;
       let map: unknown;
+      let topLevelAwait = false;
 
       try {
         const transpiled = await transpileModule(normalized, source);
 
         code = transpiled.code;
         map = transpiled.map;
+        topLevelAwait = transpiled.topLevelAwait === true;
       } catch (error) {
         throw new Error(
           `Transpiling '${normalized}' failed: ` +
@@ -376,6 +455,7 @@ export function createModuleLoader(options: {
         code,
         map,
         json: false,
+        async: topLevelAwait,
       });
 
       const directory = dirname(normalized);
@@ -451,6 +531,78 @@ export function createModuleLoader(options: {
     return undefined;
   }
 
+  /*
+   * Synchronous fallback for require.resolve()/import.meta.resolve() targeting
+   * data files (for example a package locating its own .wasm binary). Data
+   * files are not in `collected`; return the best workspace-relative path.
+   */
+  function resolveAssetPathSync(specifier: string, fromDir: string): string | undefined {
+    const withoutQuery = specifier.split(/[?#]/, 1)[0] ?? specifier;
+
+    if (withoutQuery.length === 0) {
+      return undefined;
+    }
+
+    if (
+      withoutQuery.startsWith("./") ||
+      withoutQuery.startsWith("../") ||
+      withoutQuery.startsWith("/")
+    ) {
+      const base = withoutQuery.startsWith("/")
+        ? normalizePath(withoutQuery)
+        : joinPath(fromDir, withoutQuery);
+      const candidates = candidatePaths(base);
+
+      for (const candidate of candidates) {
+        if (collected.has(candidate) || sourceCache.get(candidate) != null) {
+          return candidate;
+        }
+      }
+
+      return normalizePath(base);
+    }
+
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(withoutQuery)) {
+      return undefined;
+    }
+
+    const cached = resolutions.get(`${fromDir}|${withoutQuery}`);
+
+    if (cached != null) {
+      return cached;
+    }
+
+    const { packageDir, subpath } = splitPackageSpec(withoutQuery);
+    const packageName = packageDir.slice("node_modules/".length);
+    const parts = normalizePath(fromDir)
+      .split("/")
+      .filter((part) => part.length > 0);
+
+    for (let index = parts.length; index >= 0; index -= 1) {
+      const prefix = parts.slice(0, index).join("/");
+      const root =
+        prefix.length > 0 ? `${prefix}/node_modules/${packageName}` : `node_modules/${packageName}`;
+
+      if (sourceCache.has(`${root}/package.json`)) {
+        return subpath.length > 0 ? normalizePath(`${root}/${subpath}`) : normalizePath(root);
+      }
+    }
+
+    return subpath.length > 0
+      ? normalizePath(`${packageDir}/${subpath}`)
+      : normalizePath(packageDir);
+  }
+
+  function resolveAssetUrlSync(specifier: string, fromDir: string): string {
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(specifier)) {
+      return specifier;
+    }
+
+    const resolved = resolveAssetPathSync(specifier, fromDir) ?? normalizePath(specifier);
+
+    return `file:///${resolved}`;
+  }
+
   function createRequireAt(filename: string): RequireFunction {
     const fromDir = dirname(filename);
 
@@ -484,7 +636,8 @@ export function createModuleLoader(options: {
       }
 
       const key = `${fromDir}|${id}`;
-      const resolved = resolutions.get(key) ?? resolveSync(id, fromDir);
+      const resolved =
+        resolutions.get(key) ?? resolveSync(id, fromDir) ?? resolveAssetPathSync(id, fromDir);
 
       if (resolved == null) {
         throw new MissingModuleError(id, fromDir);
@@ -498,8 +651,35 @@ export function createModuleLoader(options: {
     return requireFunction;
   }
 
-  function executeModule(path: string): RuntimeModule {
-    const normalized = normalizePath(path);
+  function failModule(error: unknown, normalized: string): unknown {
+    delete moduleCache[normalized];
+
+    if (error instanceof Error) {
+      try {
+        if (typeof error.message === "string" && !error.message.includes("(in ")) {
+          error.message = `${error.message} (in ${normalized})`;
+        }
+      } catch {
+        /* Some host errors (for example DOMException) expose a read-only message. */
+      }
+    }
+
+    return error;
+  }
+
+  function finishModule(normalized: string, module: RuntimeModule): RuntimeModule {
+    if (isEmnapiCoreModule(normalized)) {
+      module.exports = wrapEmnapiCoreExports(module.exports);
+    }
+
+    module.loaded = true;
+    return module;
+  }
+
+  function executeModuleInternal(
+    normalized: string,
+    asyncMode: boolean,
+  ): RuntimeModule | Promise<RuntimeModule> {
     const cached = moduleCache[normalized];
 
     if (cached != null) {
@@ -542,10 +722,18 @@ export function createModuleLoader(options: {
         (requireFunction as unknown as { main?: RuntimeModule }).main = entryModule;
       }
 
+      /*
+       * Node-like absolute virtual paths: Emscripten and other toolchains use
+       * __dirname/path.parse/process.cwd() to construct absolute paths, while
+       * the workspace fs resolves both absolute-looking and relative paths.
+       */
+      const nodeFilename = `/${normalized}`;
+      const nodeDirname = directory.length === 0 ? "/" : `/${directory}`;
       const importMeta = {
-        url: `file:///${normalized}`,
-        filename: normalized,
-        dirname: directory,
+        url: `file://${nodeFilename}`,
+        filename: nodeFilename,
+        dirname: nodeDirname,
+        resolve: (specifier: string) => resolveAssetUrlSync(specifier, directory),
       };
 
       const dynamicImport = async (specifier: string): Promise<unknown> => {
@@ -561,13 +749,16 @@ export function createModuleLoader(options: {
 
         await collectModule(resolved);
 
-        return wrapEsm(executeModule(resolved).exports);
+        const imported = await executeModuleAsync(resolved);
+
+        return wrapEsm(imported.exports);
       };
 
       const moduleFunction = createModuleFunctionConstructor(dynamicImport);
       const sourceUrl = sourceUrlFor(normalized);
       const codeWithSource = `${record.code}\n//# sourceURL=${sourceUrl}`;
-      const wrappedPrefix = `(function($exports, $require, $module, $filename, $dirname, $process, $console, $Buffer, $global, $importMeta, $dynamicImport, $fetch, $Function) {
+      const innerFunction = asyncMode ? "async function" : "function";
+      const wrappedPrefix = `(function($exports, $require, $module, $filename, $dirname, $process, $console, $Buffer, $global, $globalThis, $importMeta, $dynamicImport, $fetch, $Function) {
 var exports = $exports;
 var require = $require;
 var module = $module;
@@ -577,11 +768,12 @@ var process = $process;
 var console = $console;
 var Buffer = $Buffer;
 var global = $global;
+var globalThis = $globalThis;
 var __importMeta = $importMeta;
 var __dynamicImport = $dynamicImport;
 var fetch = $fetch;
 var Function = $Function;
-return (function() {
+return (${innerFunction}() {
 `;
       const wrapped = `${wrappedPrefix}${codeWithSource}
 }).call(this);
@@ -602,40 +794,84 @@ return (function() {
         consoleValue: Console,
         bufferValue: typeof Buffer,
         globalValue: typeof globalThis,
+        globalThisValue: typeof globalThis,
         importMetaValue: unknown,
         dynamicImportValue: (specifier: string) => Promise<unknown>,
         fetchValue: typeof fetch,
         functionValue: typeof Function,
       ) => unknown;
 
-      factory.call(
+      const result = factory.call(
         module.exports,
         module.exports,
         requireFunction,
         module,
-        normalized,
-        directory,
+        nodeFilename,
+        nodeDirname,
         process,
         builtins.console,
         Buffer,
-        globalThis,
+        moduleGlobal,
+        moduleGlobal,
         importMeta,
         dynamicImport,
-        globalThis.fetch.bind(globalThis),
+        moduleGlobal.fetch.bind(moduleGlobal),
         moduleFunction,
       );
 
-      module.loaded = true;
-
-      return module;
-    } catch (error) {
-      delete moduleCache[normalized];
-
-      if (error instanceof Error && !error.message.includes("(in ")) {
-        error.message = `${error.message} (in ${normalized})`;
+      if (!asyncMode) {
+        return finishModule(normalized, module);
       }
 
-      throw error;
+      return Promise.resolve(result).then(
+        () => finishModule(normalized, module),
+        (error) => {
+          throw failModule(error, normalized);
+        },
+      );
+    } catch (error) {
+      throw failModule(error, normalized);
+    }
+  }
+
+  function executeModule(path: string): RuntimeModule {
+    const normalized = normalizePath(path);
+    const record = collected.get(normalized);
+
+    if (record?.async === true) {
+      throw new Error(`Cannot require() module '${normalized}' because it uses top-level await.`);
+    }
+
+    return executeModuleInternal(normalized, false) as RuntimeModule;
+  }
+
+  async function executeModuleAsync(path: string): Promise<RuntimeModule> {
+    const normalized = normalizePath(path);
+    const record = collected.get(normalized);
+
+    if (record?.async !== true) {
+      return executeModule(normalized);
+    }
+
+    const cached = moduleCache[normalized];
+
+    if (cached != null) {
+      return cached;
+    }
+
+    const pending = pendingAsyncModules.get(normalized);
+
+    if (pending != null) {
+      return pending;
+    }
+
+    const promise = executeModuleInternal(normalized, true) as Promise<RuntimeModule>;
+    pendingAsyncModules.set(normalized, promise);
+
+    try {
+      return await promise;
+    } finally {
+      pendingAsyncModules.delete(normalized);
     }
   }
 
@@ -667,7 +903,9 @@ return (function() {
     process,
     fs: runtimeFs.fs,
     fsPromises: runtimeFs.promises,
+    runtimeFs,
     createRequireAt,
+    workerThreads: options.workerThreads,
     onConsole: options.onConsole,
   });
 
@@ -686,7 +924,7 @@ return (function() {
         entryModule = undefined;
 
         try {
-          entryModule = executeModule(resolved);
+          entryModule = await executeModuleAsync(resolved);
 
           return entryModule.exports;
         } catch (error) {
@@ -713,12 +951,15 @@ return (function() {
             attempted.add(key);
             options.onRetry?.(`reading '${error.path}' from the workspace`);
 
-            const hydrated = await runtimeFs.hydrate(error.path, error.operation);
-
-            if (!hydrated) {
-              throw new Error(`ENOENT: no such file or directory, '${error.path}'`);
-            }
-
+            /*
+             * Even when the path does not exist, retry once with the negative
+             * entry cached. That is how optional probes succeed:
+             *   if (fs.existsSync("x.debug.wasm")) ...
+             *   if (!fs.existsSync("x.wasm")) ...
+             * The retry either takes the fallback branch or produces the real
+             * ENOENT/EISDIR error from the fs call.
+             */
+            await runtimeFs.hydrate(error.path, error.operation);
             continue;
           }
 
@@ -734,6 +975,7 @@ return (function() {
       collected.clear();
       collecting.clear();
       resolutions.clear();
+      pendingAsyncModules.clear();
 
       for (const key of Object.keys(moduleCache)) {
         delete moduleCache[key];

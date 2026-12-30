@@ -54,6 +54,7 @@ Dataverse-specific commands:
 | `open <file>`   | Open a workspace file in the editor.                             |
 | `code <file>`   | Alias for `open`.                                                |
 | `node ...`      | Run a file with the direct runtime.                              |
+| `wasm <file>`   | Run a workspace `wasm32-wasip1` module.                          |
 | `npm ...`       | Run scripts or install dependencies.                             |
 | `npx ...`       | Install if needed and run a package binary.                      |
 | `git ...`       | status/add/commit/log/branch/switch/init/remote/fetch/pull/push. |

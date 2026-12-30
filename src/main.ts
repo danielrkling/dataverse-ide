@@ -42,6 +42,7 @@ import {
 } from "./workspace/fsProvider.js";
 
 import {
+  describeRecentWorkspace,
   getMirroredWorkspace,
   listRecentWorkspaces,
   removeRecentWorkspace,
@@ -99,17 +100,6 @@ const recentWorkspacesEmpty = document.getElementById(
 
 function setStatus(message: string): void {
   status.textContent = message;
-}
-
-function formatOpenedAt(timestamp: string): string {
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(new Date(timestamp));
-  } catch {
-    return timestamp;
-  }
 }
 
 function setButtonsDisabled(disabled: boolean): void {
@@ -419,8 +409,7 @@ async function renderRecentWorkspaces(): Promise<void> {
   const favoriteIds = new Set(listFavoriteWorkspaces().map((entry) => entry.id));
 
   records.sort(
-    (left, right) =>
-      Number(favoriteIds.has(right.id)) - Number(favoriteIds.has(left.id)),
+    (left, right) => Number(favoriteIds.has(right.id)) - Number(favoriteIds.has(left.id)),
   );
 
   recentWorkspacesEmpty.hidden = records.length > 0;
@@ -448,29 +437,7 @@ async function renderRecentWorkspaces(): Promise<void> {
 
     const meta = document.createElement("span");
     meta.className = "recent-workspace-meta";
-    const rootLinked =
-      record.kind === "local" ||
-      (record.kind === "mirror" && record.mounts.some((mount) => mount.virtualPath === "/"));
-    const metaParts = [rootLinked ? "Local Folder Root" : "Browser Root"];
-
-    if (record.kind === "mirror") {
-      const subfolderPaths = record.mounts
-        .map((mount) => mount.virtualPath)
-        .filter((virtualPath) => virtualPath !== "/");
-
-      metaParts.push(...subfolderPaths.slice(0, 2));
-
-      if (subfolderPaths.length > 2) {
-        metaParts.push(`+${subfolderPaths.length - 2}`);
-      }
-    }
-
-    if (record.kind !== "mirror") {
-      metaParts.push("converts on open");
-    }
-
-    metaParts.push(`Opened ${formatOpenedAt(record.lastOpenedAt)}`);
-    meta.textContent = metaParts.join(" · ");
+    meta.textContent = describeRecentWorkspace(record);
 
     content.append(name, meta);
     openButton.append(icon, content);

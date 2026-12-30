@@ -8,10 +8,15 @@ import type {
   EntryPoint,
   WorkspaceReaderStats,
 } from "./compiler.js";
-
+import type { EsbuildPluginSpec } from "./pluginSpec.js";
 
 import { captureDirtyDocuments } from "../shared/liveDocuments.js";
 import { getActiveMirrorSession } from "../../workspace/mirrorRuntime.js";
+import {
+  canUseFsBroker,
+  startFsBroker,
+  type FsBrokerHandle,
+} from "../node-runtime/fsBrokerHost.js";
 
 /*
  * Worker-backed esbuild runner.
@@ -88,6 +93,22 @@ export type BuildRequestInput = {
   outExtension?: Record<string, string>;
   allowOverwrite?: boolean;
   solid?: "off" | "v1" | "v2";
+
+  /** Declarative plugin references from esbuild.config.json. */
+  plugins?: EsbuildPluginSpec[];
+  /** Base directory for resolving plugin specifiers (config file directory). */
+  pluginBaseDir?: string;
+  /** Token returned by loadScriptConfig for a script config's live plugins. */
+  scriptConfigToken?: string;
+  /** Bumped by an explicit config reload so plugin runtimes are recreated. */
+  pluginGeneration?: number;
+};
+
+export type ScriptConfigWorkerResult = {
+  id: number;
+  token: string;
+  config: Record<string, unknown>;
+  pluginNames: string[];
 };
 
 export type TransformRequestInput = {
@@ -108,7 +129,21 @@ type WorkerResponse =
       response: BuildResponse;
       stats?: WorkspaceReaderStats;
     }
-  | { type: "response"; id: number; ok: false; error: string };
+  | { type: "response"; id: number; ok: false; error: string }
+  | {
+      type: "configResponse";
+      id: number;
+      ok: true;
+      token: string;
+      config: Record<string, unknown>;
+      pluginNames: string[];
+    }
+  | { type: "configResponse"; id: number; ok: false; error: string };
+
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_CONFIG_TIMEOUT_MS = 20_000;
 
 function formatReaderStats(stats: WorkspaceReaderStats | undefined): string {
   if (stats == null) {
@@ -134,19 +169,90 @@ export class EsbuildBuildRunner {
   private latestDependencies: readonly string[] = [];
   private worker: Worker | undefined;
   private workerReady: Promise<void> | undefined;
+  private fsBroker: FsBrokerHandle | undefined;
   private pending = new Map<
     number,
     {
       resolve: (value: { response: BuildResponse; stats?: WorkspaceReaderStats }) => void;
       reject: (error: Error) => void;
+      timer: TimerHandle;
     }
   >();
+  private configPending = new Map<
+    number,
+    {
+      resolve: (value: ScriptConfigWorkerResult) => void;
+      reject: (error: Error) => void;
+      timer: TimerHandle;
+    }
+  >();
+  private readonly buildTimeoutMs: number;
+  private readonly configTimeoutMs: number;
 
   constructor(
     private readonly vscode: typeof vscodeType,
     private readonly workspaceRootUri: vscodeType.Uri,
     private readonly outputChannel: vscodeType.OutputChannel,
-  ) {}
+    options: { buildTimeoutMs?: number; configTimeoutMs?: number } = {},
+  ) {
+    this.buildTimeoutMs =
+      options.buildTimeoutMs != null &&
+      Number.isFinite(options.buildTimeoutMs) &&
+      options.buildTimeoutMs > 0
+        ? Math.floor(options.buildTimeoutMs)
+        : DEFAULT_TIMEOUT_MS;
+    this.configTimeoutMs =
+      options.configTimeoutMs != null &&
+      Number.isFinite(options.configTimeoutMs) &&
+      options.configTimeoutMs > 0
+        ? Math.floor(options.configTimeoutMs)
+        : DEFAULT_CONFIG_TIMEOUT_MS;
+  }
+
+  private resetWorker(error: Error): void {
+    const worker = this.worker;
+    this.worker = undefined;
+    this.workerReady = undefined;
+    this.initialized = false;
+
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+
+    for (const pending of this.configPending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.configPending.clear();
+
+    this.fsBroker?.worker.terminate();
+    this.fsBroker = undefined;
+    worker?.terminate();
+  }
+
+  private handleTimeout(
+    id: number,
+    kind: "build" | "transform" | "config",
+    timeoutMs: number,
+  ): void {
+    const label = kind === "config" ? "config load" : kind === "transform" ? "transform" : "build";
+    const error = new Error(
+      `[esbuild] ${label} timed out after ${timeoutMs}ms. The compiler worker ` +
+        "was terminated and will restart on the next build. This usually means a " +
+        "workspace plugin or wasm worker deadlocked; check the plugin and retry.",
+    );
+
+    this.outputChannel.appendLine(error.message);
+    const pending = this.pending.get(id);
+    const configPending = this.configPending.get(id);
+    this.pending.delete(id);
+    this.configPending.delete(id);
+    pending?.reject(error);
+    configPending?.reject(error);
+    this.resetWorker(error);
+  }
 
   private ensureWorker(): Promise<void> {
     if (this.workerReady != null) {
@@ -159,37 +265,91 @@ export class EsbuildBuildRunner {
       return Promise.reject(new Error("No active workspace is available for esbuild."));
     }
 
-    const worker = createModuleWorker(compilerWorkerUrl, { name: "dataverse-esbuild-compiler" });
-    this.worker = worker;
+    this.workerReady = (async () => {
+      /*
+       * Workspace plugin code reads wasm/data files synchronously through the
+       * node-runtime fs shim. In cross-origin-isolated hosts give it the SAB
+       * broker so sync reads work even inside async package loaders without
+       * hydration retries.
+       */
+      let broker: FsBrokerHandle | undefined;
 
-    worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
-      const message = event.data;
-      const pending = this.pending.get(message.id);
-      this.pending.delete(message.id);
-
-      if (pending == null) {
-        return;
+      if (canUseFsBroker()) {
+        try {
+          broker = await startFsBroker(session.mirrorHandle, false);
+        } catch (error) {
+          this.outputChannel.appendLine(
+            `[esbuild] Could not start filesystem broker: ${
+              error instanceof Error ? error.message : String(error)
+            }; using hydrate mode.`,
+          );
+        }
       }
 
-      if (message.ok) {
-        pending.resolve({ response: message.response, stats: message.stats });
-      } else {
-        pending.reject(new Error(message.error));
-      }
-    });
+      this.fsBroker = broker;
 
-    worker.addEventListener("error", (event) => {
-      const error = new Error(event.message || "esbuild worker failed.");
+      const worker = createModuleWorker(compilerWorkerUrl, {
+        name: "dataverse-esbuild-compiler",
+      });
+      this.worker = worker;
 
-      for (const pending of this.pending.values()) {
-        pending.reject(error);
-      }
+      worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
+        const message = event.data;
 
-      this.pending.clear();
-    });
+        if (message.type === "configResponse") {
+          const configPending = this.configPending.get(message.id);
+          this.configPending.delete(message.id);
 
-    worker.postMessage({ type: "init", mirrorRoot: session.mirrorHandle });
-    this.workerReady = Promise.resolve();
+          if (configPending == null) {
+            return;
+          }
+
+          clearTimeout(configPending.timer);
+
+          if (message.ok) {
+            configPending.resolve({
+              id: message.id,
+              token: message.token,
+              config: message.config,
+              pluginNames: message.pluginNames,
+            });
+          } else {
+            configPending.reject(new Error(message.error));
+          }
+
+          return;
+        }
+
+        const pending = this.pending.get(message.id);
+        this.pending.delete(message.id);
+
+        if (pending == null) {
+          return;
+        }
+
+        clearTimeout(pending.timer);
+
+        if (message.ok) {
+          pending.resolve({ response: message.response, stats: message.stats });
+        } else {
+          pending.reject(new Error(message.error));
+        }
+      });
+
+      worker.addEventListener("error", (event) => {
+        const error = new Error(event.message || "esbuild worker failed.");
+
+        this.outputChannel.appendLine(`[esbuild] ${error.message}`);
+        this.resetWorker(error);
+      });
+
+      worker.postMessage({
+        type: "init",
+        mirrorRoot: session.mirrorHandle,
+        fsBrokerSab: this.fsBroker?.sab,
+      });
+    })();
+
     return this.workerReady;
   }
 
@@ -200,7 +360,11 @@ export class EsbuildBuildRunner {
     const id = this.nextRequestId++;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(
+        () => this.handleTimeout(id, kind, this.buildTimeoutMs),
+        this.buildTimeoutMs,
+      );
+      this.pending.set(id, { resolve, reject, timer });
       const message = { type: kind, id, input };
       this.worker?.postMessage(message);
     });
@@ -257,6 +421,43 @@ export class EsbuildBuildRunner {
     }
   }
 
+  async loadScriptConfig(
+    path: string,
+    options: { force?: boolean } = {},
+  ): Promise<Omit<ScriptConfigWorkerResult, "id">> {
+    if (this.disposed) {
+      throw new Error("[esbuild] build runner has been disposed.");
+    }
+
+    await this.ensureWorker();
+
+    const id = this.nextRequestId++;
+    const virtualFiles: Record<string, string> = {};
+
+    for (const [filePath, text] of captureDirtyDocuments(this.vscode, this.workspaceRootUri)) {
+      virtualFiles[filePath] = text;
+    }
+
+    const result = await new Promise<ScriptConfigWorkerResult>((resolve, reject) => {
+      const timer = setTimeout(
+        () => this.handleTimeout(id, "config", this.configTimeoutMs),
+        this.configTimeoutMs,
+      );
+      this.configPending.set(id, { resolve, reject, timer });
+      this.worker?.postMessage({
+        type: "loadConfig",
+        id,
+        path,
+        virtualFiles,
+        force: options.force === true,
+      });
+    });
+
+    const { id: _id, ...rest } = result;
+
+    return rest;
+  }
+
   async transform(input: TransformRequestInput): Promise<BuildRunnerResponse> {
     if (this.disposed) {
       return { ok: false, error: "[esbuild] build runner has been disposed." };
@@ -289,11 +490,20 @@ export class EsbuildBuildRunner {
     this.worker?.terminate();
     this.worker = undefined;
     this.workerReady = undefined;
+    this.fsBroker?.worker.terminate();
+    this.fsBroker = undefined;
 
     for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("esbuild worker disposed."));
+    }
+
+    for (const pending of this.configPending.values()) {
+      clearTimeout(pending.timer);
       pending.reject(new Error("esbuild worker disposed."));
     }
 
     this.pending.clear();
+    this.configPending.clear();
   }
 }

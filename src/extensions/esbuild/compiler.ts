@@ -40,6 +40,7 @@ import {
 } from "../shared/packageResolver.js";
 
 import { createSolidEsbuildPlugin, type SolidCompilerVersion } from "./solidPlugin.js";
+import type { EsbuildPluginSpec } from "./pluginSpec.js";
 
 export type BuildOutputFile = {
   /** Workspace-relative destination path. */
@@ -91,6 +92,13 @@ export type WorkspaceReader = {
 
   /** Mutable counters for this reader (when the reader tracks them). */
   readonly stats?: WorkspaceReaderStats;
+
+  /**
+   * OPFS/directory root backing this reader, when available. Used to bootstrap
+   * nested worker threads inside the compiler worker with read access to the
+   * same workspace.
+   */
+  readonly rootHandle?: FileSystemDirectoryHandle;
 };
 
 export type BuildRequest = {
@@ -196,6 +204,15 @@ export type BuildRequest = {
    *   "v2"  - @solidjs/babel-plugin (Solid 2.x)
    */
   solid?: SolidCompilerVersion | "off";
+
+  /** Declarative plugin references from esbuild.config.json. */
+  plugins?: EsbuildPluginSpec[];
+  /** Script config token whose live plugins were loaded in the compiler worker. */
+  scriptConfigToken?: string;
+  /** Base directory for resolving plugin specifiers (config file directory). */
+  pluginBaseDir?: string;
+  /** Bumped by an explicit config reload so plugin runtimes are recreated. */
+  pluginGeneration?: number;
 };
 
 export type TransformRequest = {
@@ -382,7 +399,7 @@ export function createWorkspaceReader(
  * Applies per-build generated sources above the actual workspace filesystem.
  * A virtual entry can import real workspace files and npm packages normally.
  */
-function withVirtualFiles(
+export function withVirtualFiles(
   workspace: WorkspaceReader,
   virtualFiles: Record<string, string> | undefined,
 ): WorkspaceReader {
@@ -408,6 +425,7 @@ function withVirtualFiles(
 
   return {
     stats: workspace.stats,
+    rootHandle: workspace.rootHandle,
 
     async readBytes(path: string): Promise<Uint8Array | undefined> {
       const normalized = normalizePath(path);
@@ -2116,10 +2134,33 @@ function createResolverOptions(
   };
 }
 
-function createBuildPlugins(state: BuildState, resolverOptions: ResolverOptions): esbuild.Plugin[] {
+async function createBuildPlugins(
+  state: BuildState,
+  resolverOptions: ResolverOptions,
+): Promise<esbuild.Plugin[]> {
   const { request } = state;
   const solid = request.solid ?? "off";
   const plugins: esbuild.Plugin[] = [];
+
+  /*
+   * Workspace plugins run before built-in transforms and before the
+   * workspace-fs catch-all onLoad. Everything else falls through to the
+   * normal loader when a plugin returns undefined/null.
+   */
+  if (request.scriptConfigToken != null) {
+    const { resolveScriptConfigPlugins } = await import("./workspacePlugins.js");
+    plugins.push(...(await resolveScriptConfigPlugins(request.scriptConfigToken, state.reader)));
+  } else if (request.plugins != null && request.plugins.length > 0) {
+    const { resolveWorkspacePluginSpecs } = await import("./workspacePlugins.js");
+    const resolved = await resolveWorkspacePluginSpecs(
+      request.plugins,
+      request.pluginBaseDir ?? "",
+      state.reader,
+      request.pluginGeneration ?? 0,
+    );
+
+    plugins.push(...resolved.plugins);
+  }
 
   /*
    * Solid compiles before esbuild's loaders and before the workspace-fs
@@ -2344,6 +2385,10 @@ function buildRequestKey(request: BuildRequest): string {
     publicPath: request.publicPath,
     outExtension: request.outExtension,
     allowOverwrite: request.allowOverwrite,
+    plugins: request.plugins ?? [],
+    scriptConfigToken: request.scriptConfigToken,
+    pluginBaseDir: request.pluginBaseDir ?? "",
+    pluginGeneration: request.pluginGeneration ?? 0,
     solid: request.solid ?? "off",
     virtualFiles: Object.keys(request.virtualFiles ?? {}).sort(),
   });
@@ -2469,7 +2514,7 @@ export async function runBuild(request: BuildRequest): Promise<BuildResponse> {
       state.dependencyPaths.add(tsconfig.path);
     }
 
-    const plugins = createBuildPlugins(state, createResolverOptions(request, tsconfig));
+    const plugins = await createBuildPlugins(state, createResolverOptions(request, tsconfig));
     const options = await createBuildOptions(request, plugins, tsconfig);
     const result = await esbuild.build(options);
 
@@ -2528,7 +2573,7 @@ export class EsbuildBuildSession {
           state.dependencyPaths.add(tsconfig.path);
         }
 
-        const plugins = createBuildPlugins(state, createResolverOptions(request, tsconfig));
+        const plugins = await createBuildPlugins(state, createResolverOptions(request, tsconfig));
 
         this.context = await esbuild.context(await createBuildOptions(request, plugins, tsconfig));
 
@@ -2548,6 +2593,13 @@ export class EsbuildBuildSession {
         if (tsconfig.path != null) {
           state.dependencyPaths.add(tsconfig.path);
         }
+
+        /*
+         * Refresh the live plugin runtime with this rebuild's reader even when
+         * the esbuild context itself is reused. Workspace plugins may call
+         * fs/readText during onStart/onLoad.
+         */
+        await createBuildPlugins(state, createResolverOptions(request, tsconfig));
 
         state.generation += 1;
       }

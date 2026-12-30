@@ -33,6 +33,12 @@ export const BROKER_IDX_REQUEST_HEADER_LENGTH = 1;
 export const BROKER_IDX_REQUEST_LENGTH = 2;
 export const BROKER_IDX_RESPONSE_HEADER_LENGTH = 3;
 export const BROKER_IDX_RESPONSE_LENGTH = 4;
+/*
+ * Cross-client mutex (0 = free, 1 = held). The broker worker only reads the
+ * status slot, but nested wasm workers may share this SAB with the main
+ * runtime worker, so clients serialize their frame exchanges here.
+ */
+export const BROKER_IDX_CLIENT_LOCK = 5;
 
 /* A single synchronous OPFS operation should never take this long. */
 export const BROKER_TIMEOUT_MS = 60_000;

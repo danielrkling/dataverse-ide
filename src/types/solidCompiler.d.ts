@@ -25,3 +25,9 @@ declare module "@babel/preset-typescript" {
 
   export default preset;
 }
+
+declare module "@babel/plugin-transform-modules-commonjs" {
+  const plugin: (api: unknown, options?: Record<string, unknown>) => unknown;
+
+  export default plugin;
+}

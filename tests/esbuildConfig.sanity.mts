@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { toJsonSchema } from "@valibot/to-json-schema";
 import * as v from "valibot";
 
-import { ESBUILD_CONFIG_SCHEMA, ESBUILD_DEFAULT_CONFIG } from "../src/extensions/esbuild/config.js";
+import {
+  ESBUILD_CONFIG_SCHEMA,
+  ESBUILD_DEFAULT_CONFIG,
+  isEsbuildScriptConfigPath,
+  parseEsbuildConfigObject,
+} from "../src/extensions/esbuild/config.js";
 
 const defaults = v.parse(ESBUILD_CONFIG_SCHEMA, {});
 
@@ -47,6 +52,41 @@ const invalidRecord = v.parse(ESBUILD_CONFIG_SCHEMA, {
 });
 
 assert.deepEqual(invalidRecord.entryPoints, ["src/app.ts"]);
+
+const withPlugins = v.parse(ESBUILD_CONFIG_SCHEMA, {
+  plugins: [
+    "some-esbuild-plugin",
+    { from: "./build/plugin.ts", options: { feature: true } },
+    "  ",
+    { from: "" },
+    42,
+  ],
+});
+
+assert.deepEqual(withPlugins.plugins, [
+  "some-esbuild-plugin",
+  { from: "./build/plugin.ts", options: { feature: true } },
+]);
+
+assert.equal(withPlugins.entryPoints[0], "src/app.ts");
+assert.deepEqual(ESBUILD_DEFAULT_CONFIG.plugins, []);
+
+assert.equal(isEsbuildScriptConfigPath("esbuild.config.ts"), true);
+assert.equal(isEsbuildScriptConfigPath("config/build.mjs"), true);
+assert.equal(isEsbuildScriptConfigPath("esbuild.config.json"), false);
+
+const parsedObject = parseEsbuildConfigObject(
+  { entryPoints: ["src/main.ts"], outdir: "build", plugins: [{ from: "./p.js" }] },
+  "esbuild.config.ts",
+);
+
+assert.deepEqual(parsedObject.entryPoints, ["src/main.ts"]);
+assert.equal(parsedObject.outdir, "build");
+assert.deepEqual(parsedObject.plugins, [{ from: "./p.js" }]);
+assert.throws(
+  () => parseEsbuildConfigObject(null, "esbuild.config.ts"),
+  /not a valid esbuild config/,
+);
 
 const jsonSchema = toJsonSchema(ESBUILD_CONFIG_SCHEMA, { errorMode: "ignore" });
 

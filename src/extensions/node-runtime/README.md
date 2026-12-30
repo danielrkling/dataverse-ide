@@ -149,6 +149,29 @@ the default. Writes still use the overlay and flush after the run.
   `vscode.workspace.fs` does not fire `onDidSaveTextDocument`.
 - Each run starts with a fresh module graph.
 
+## Wasm packages
+
+The runtime loads npm-installed WebAssembly packages from the workspace `node_modules`:
+
+- **Fs-loaded wasm** (for example `@swc/wasm`) can read its `.wasm` with `fs.readFileSync`
+  or `require.resolve`/`import.meta.resolve` and instantiate it with `WebAssembly`.
+- **Emscripten packages** (for example `sql.js`) get the workspace `fetch` bridge and
+  worker-global `process`/`Buffer`/`global` shims, so they choose Node-style startup and
+  resolve their `.wasm` from the workspace.
+- **NAPI-RS wasm32-wasi packages** (for example `@solidjs/compiler-wasm32-wasi`,
+  `@tailwindcss/oxide-wasm32-wasi` and `rolldown`'s
+  `@rolldown/binding-wasm32-wasi`) use a `node:wasi` preview 1 shim backed by `runtimeFs`.
+  The esbuild workspace plugin host also supports `wasm32-wasip1-threads` packages by
+  prewarming real browser worker threads; they mount the workspace through the shared
+  read-only SAB broker. Entry scripts that use top-level await (such as napi-rs's
+  `wasi-worker.mjs`) are executed asynchronously; a synchronous `require()` of such a
+  module throws.
+- `worker_threads.Worker` runs workspace scripts in nested browser workers (with
+  `workerData`/`parentPort` messaging, plus both `onmessage` and `.on("message")`
+  listeners).
+- The shell command `wasm <file> [args...]` runs `wasm32-wasip1` command/reactor modules
+  against the workspace using the same WASI shim.
+
 ## Recipes
 
 ### Run a build script
@@ -190,7 +213,10 @@ use `Node: Run File with Permissions…` and pick that level for one run.
 
 ## Limits
 
-- No child processes, native addons, worker threads or real sockets.
+- No child processes, native addons or real sockets. `worker_threads` supports browser
+  workspace workers, not OS threads; `cluster` and MessagePort transfer are still stubs.
+- WASI preview 1 implements filesystem/stdio/clock/random/poll_oneoff basics; symlinks,
+  sockets and WASI preview 2 components are not supported.
 - `crypto.createHash`, `child_process` and `.node` binaries are stubs.
 - `v8` startup-snapshot probes and `readline` cursor helpers are stubs; `readline` has no
   interactive input. Bundled CLIs that only use them for optional features still run.

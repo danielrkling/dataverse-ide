@@ -342,6 +342,8 @@ export const CONFIG_JSON_SCHEMAS: ConfigJsonSchemaEntry[] = [
       resolveExtensions: "Implicit extension order (defaults to esbuild's list).",
       nodePaths: "Additional package roots searched for bare imports.",
       packages: "Set to external to leave all package imports external.",
+      plugins:
+        "Workspace-resolved esbuild plugins: specifier strings or { from, options } objects. Script configs (esbuild.config.ts/.js) can also pass live plugin objects/factories.",
       solid:
         'Solid JSX compiler: "v1" (babel-preset-solid) or "v2" (@solidjs/babel-plugin 2.x); "off" leaves JSX to esbuild.',
     },

@@ -4,12 +4,8 @@ import {
   MenuRegistry,
 } from "@codingame/monaco-vscode-api/vscode/vs/platform/actions/common/actions";
 import { contributeCommandManifest } from "../extensions/api.js";
-import { listRecentWorkspaces } from "./recentWorkspaces.js";
-import {
-  ensureWorkspacePermission,
-  rootUri,
-  workspaceRootUriForName,
-} from "./fsProvider.js";
+import { describeRecentWorkspace, listRecentWorkspaces } from "./recentWorkspaces.js";
+import { ensureWorkspacePermission, rootUri, workspaceRootUriForName } from "./fsProvider.js";
 import {
   createBrowserOnlyMirroredWorkspace,
   createMirroredWorkspace,
@@ -136,9 +132,7 @@ async function renameActiveWorkspace(): Promise<void> {
     renameFavoriteWorkspace(session.record.id, nextName);
   } catch (error) {
     void vscode.window.showErrorMessage(
-      `Could not rename the workspace: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      `Could not rename the workspace: ${error instanceof Error ? error.message : String(error)}`,
     );
     return;
   }
@@ -209,9 +203,7 @@ async function createMirrorFromFolderCommand(): Promise<void> {
     await switchTo(mirrorWorkspaceHash(session.record.id));
   } catch (error) {
     void vscode.window.showErrorMessage(
-      `Could not create the workspace: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      `Could not create the workspace: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -302,14 +294,7 @@ export async function ensureWorkspaceSwitcher(): Promise<void> {
               ? `$(cloud) ${record.name}`
               : `$(mirror) ${record.name}`
             : `$(cloud) ${record.name}`,
-      description:
-        record.kind === "local"
-          ? "Local folder · converts on open"
-          : record.kind === "mirror"
-            ? record.mounts.length === 0
-              ? "Browser workspace (OPFS)"
-              : "Workspace (OPFS)"
-            : "Browser workspace · converts on open",
+      description: describeRecentWorkspace(record),
       record,
     }));
 

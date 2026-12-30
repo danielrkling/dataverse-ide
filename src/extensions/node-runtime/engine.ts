@@ -9,15 +9,11 @@
 
 import { createModuleWorker } from "../../util/moduleWorker.js";
 import nodeWorkerUrl from "./worker.ts?worker&url";
-import fsBrokerWorkerUrl from "./fsBrokerWorker.ts?worker&url";
 import type * as vscodeType from "vscode";
 
 import { DEFAULT_NODE_FS_CACHE, type NodeFsCacheMode } from "./fsCache.js";
 import { DEFAULT_NODE_FS_MODE, getNodeFsMode, type NodeFsMode } from "./fsMode.js";
-import {
-  BROKER_SAB_BYTES,
-  type FsBrokerWorkerMessage,
-} from "./fsBrokerProtocol.js";
+import { canUseFsBroker, startFsBroker, type FsBrokerHandle } from "./fsBrokerHost.js";
 import type { RuntimeIssue } from "./errorInfo.js";
 import type { NodePermissionLevel } from "./permissions.js";
 import { isProxyConfigured, readProxySettings } from "../proxy/settings.js";
@@ -56,124 +52,12 @@ export type DirectNodeEngine = {
     options?: { fsCache?: NodeFsCacheMode },
   ) => Promise<number>;
   runProgram: (path: string, options?: DirectNodeRunOptions) => Promise<number>;
+  runWasiFile: (path: string, options?: DirectNodeRunOptions) => Promise<number>;
   dispose: () => void;
 };
 
-type FsBrokerHandle = {
-  sab: SharedArrayBuffer;
-  worker: Worker;
-};
-
-function canUseFsBroker(): boolean {
-  try {
-    return (
-      typeof SharedArrayBuffer === "function" &&
-      typeof Atomics === "object" &&
-      typeof Atomics.wait === "function" &&
-      typeof Worker === "function" &&
-      (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated === true
-    );
-  } catch {
-    return false;
-  }
-}
-
 function isSignalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
-}
-
-function abortError(): Error {
-  const error = new Error("Filesystem broker startup cancelled.");
-  error.name = "AbortError";
-  return error;
-}
-
-async function startFsBroker(
-  mirrorRoot: FileSystemDirectoryHandle,
-  writable: boolean,
-  signal?: AbortSignal,
-): Promise<FsBrokerHandle | undefined> {
-  if (!canUseFsBroker()) {
-    return undefined;
-  }
-
-  if (signal?.aborted === true) {
-    throw abortError();
-  }
-
-  const sab = new SharedArrayBuffer(BROKER_SAB_BYTES);
-  const worker = createModuleWorker(fsBrokerWorkerUrl, {
-    name: "dataverse-node-fs-broker",
-  });
-
-  return new Promise<FsBrokerHandle>((resolve, reject) => {
-    let settled = false;
-
-    const cleanup = (): void => {
-      worker.removeEventListener("message", onMessage);
-      worker.removeEventListener("error", onError);
-      worker.removeEventListener("messageerror", onMessageError);
-      signal?.removeEventListener("abort", onAbort);
-    };
-
-    const fail = (error: Error): void => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      cleanup();
-      worker.terminate();
-      reject(error);
-    };
-
-    const onMessage = (event: MessageEvent<FsBrokerWorkerMessage>): void => {
-      const message = event.data;
-
-      if (message?.type === "ready") {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        cleanup();
-        resolve({ sab, worker });
-        return;
-      }
-
-      if (message?.type === "ready-error") {
-        fail(new Error(message.error.message));
-      }
-    };
-
-    const onError = (event: ErrorEvent): void => {
-      fail(new Error(event.message || "Filesystem broker worker failed."));
-    };
-
-    const onMessageError = (): void => {
-      fail(new Error("Filesystem broker worker message could not be deserialized."));
-    };
-
-    const onAbort = (): void => {
-      fail(abortError());
-    };
-
-    worker.addEventListener("message", onMessage);
-    worker.addEventListener("error", onError);
-    worker.addEventListener("messageerror", onMessageError);
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      worker.postMessage({
-        type: "init",
-        mirrorRoot,
-        sab,
-        writable,
-      } satisfies import("./fsBrokerProtocol.js").FsBrokerBrokerInitMessage);
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error(String(error)));
-    }
-  });
 }
 
 export function createDirectNodeEngine(
@@ -447,6 +331,202 @@ export function createDirectNodeEngine(
     });
   }
 
+  async function runWasiFile(
+    modulePath: string,
+    options: DirectNodeRunOptions = {},
+  ): Promise<number> {
+    if (options.signal?.aborted === true) {
+      return 130;
+    }
+
+    const session = getActiveMirrorSession();
+
+    if (session == null) {
+      throw new Error("No active workspace is available for the WASI runner.");
+    }
+
+    const level = options.level ?? "trusted";
+    const permissions = permissionsForLevel(level);
+    const fsMode = options.fsMode ?? (getNodeFsMode(vscode, rootUri) || DEFAULT_NODE_FS_MODE);
+    const runId = nextRunId++;
+    const log =
+      options.log ??
+      ((line: string) => {
+        outputChannel.appendLine(line);
+      });
+
+    let broker: FsBrokerHandle | undefined;
+
+    if (fsMode !== "hydrate" && canUseFsBroker()) {
+      try {
+        broker = await startFsBroker(
+          session.mirrorHandle,
+          permissions.filesystem === "read-write",
+          options.signal,
+        );
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          return 130;
+        }
+
+        log(
+          `[wasm] Could not start filesystem broker: ${
+            error instanceof Error ? error.message : String(error)
+          }; using hydrate mode.`,
+        );
+      }
+    }
+
+    if (isSignalAborted(options.signal)) {
+      broker?.worker.terminate();
+      return 130;
+    }
+
+    return new Promise<number>((resolve) => {
+      const worker = createModuleWorker(nodeWorkerUrl, {
+        name: `dataverse-wasi-${runId}`,
+      });
+      activeWorkers.add(worker);
+
+      if (broker != null) {
+        activeWorkers.add(broker.worker);
+      }
+
+      let settled = false;
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (cancelTimer != null) {
+          clearTimeout(cancelTimer);
+          cancelTimer = undefined;
+        }
+
+        options.signal?.removeEventListener("abort", onAbort);
+        activeWorkers.delete(worker);
+        worker.terminate();
+
+        if (broker != null) {
+          activeWorkers.delete(broker.worker);
+          broker.worker.terminate();
+        }
+      };
+
+      const finish = (exitCode: number): void => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanup();
+        resolve(exitCode);
+      };
+
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+
+        try {
+          const cancel: NodeWorkerIncoming = { type: "cancel", runId };
+          worker.postMessage(cancel);
+        } catch {
+          /* Worker may already be shutting down. */
+        }
+
+        cancelTimer ??= setTimeout(() => finish(130), 750);
+      };
+
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      worker.addEventListener("message", (event: MessageEvent<NodeWorkerOutgoing>) => {
+        const message = event.data;
+
+        if (message.runId !== runId) {
+          return;
+        }
+
+        switch (message.type) {
+          case "stdout":
+            (options.stdout ?? ((data: string) => outputChannel.append(data)))(message.data);
+            break;
+
+          case "stderr":
+            (options.stderr ?? ((data: string) => outputChannel.append(data)))(message.data);
+            break;
+
+          case "log":
+            log(message.line);
+            break;
+
+          case "exit": {
+            if (message.changedPaths.length > 0) {
+              if (message.changes != null && message.changes.length > 0) {
+                const writes = message.changes
+                  .filter((change) => change.kind !== "delete")
+                  .map((change) => change.path);
+                const deletes = message.changes
+                  .filter((change) => change.kind === "delete")
+                  .map((change) => change.path);
+
+                if (writes.length > 0) {
+                  session.engine.notifyExternalMirrorChanges(writes, "write");
+                }
+
+                if (deletes.length > 0) {
+                  session.engine.notifyExternalMirrorChanges(deletes, "delete");
+                }
+              } else {
+                session.engine.notifyExternalMirrorChanges(message.changedPaths, "write");
+              }
+
+              void notifyFilesChanged(message.changedPaths);
+            }
+
+            finish(message.exitCode);
+            break;
+          }
+        }
+      });
+
+      worker.addEventListener("error", (event) => {
+        const detail = event.message || "unknown worker error";
+
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          `[wasm] Worker error: ${detail}\n`,
+        );
+        finish(1);
+      });
+
+      worker.addEventListener("messageerror", () => {
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          "[wasm] Worker message could not be deserialized.\n",
+        );
+        finish(1);
+      });
+
+      try {
+        worker.postMessage({
+          type: "runWasi",
+          runId,
+          mirrorRoot: session.mirrorHandle,
+          fsBrokerSab: broker?.sab,
+          modulePath,
+          cwd: options.cwd,
+          argv: options.argv,
+          env: options.env,
+          level,
+        } satisfies NodeWorkerIncoming);
+      } catch (error) {
+        (options.stderr ?? ((data: string) => outputChannel.append(data)))(
+          `[wasm] Could not start worker: ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        );
+        finish(1);
+      }
+    });
+  }
+
   return {
     runFile(
       entryPath: string,
@@ -460,6 +540,8 @@ export function createDirectNodeEngine(
     },
 
     runProgram,
+
+    runWasiFile,
 
     dispose() {
       for (const worker of [...activeWorkers]) {

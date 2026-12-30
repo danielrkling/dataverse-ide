@@ -63,6 +63,48 @@ export async function getMirroredWorkspace(
   return value as MirroredWorkspaceRecent;
 }
 
+function formatOpenedAt(timestamp: string): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(timestamp));
+  } catch {
+    return timestamp;
+  }
+}
+
+/*
+ * Shared description shown on the splash screen recent-workspace list and
+ * the "Choose Recent Workspace" quick pick.
+ */
+export function describeRecentWorkspace(record: RecentWorkspace): string {
+  const rootLinked =
+    record.kind === "local" ||
+    (record.kind === "mirror" && record.mounts.some((mount) => mount.virtualPath === "/"));
+  const parts = [rootLinked ? "Local Folder Root" : "Browser Root"];
+
+  if (record.kind === "mirror") {
+    const subfolderPaths = record.mounts
+      .map((mount) => mount.virtualPath)
+      .filter((virtualPath) => virtualPath !== "/");
+
+    parts.push(...subfolderPaths.slice(0, 2));
+
+    if (subfolderPaths.length > 2) {
+      parts.push(`+${subfolderPaths.length - 2}`);
+    }
+  }
+
+  if (record.kind !== "mirror") {
+    parts.push("converts on open");
+  }
+
+  parts.push(`Opened ${formatOpenedAt(record.lastOpenedAt)}`);
+
+  return parts.join(" · ");
+}
+
 export function supportsOpfs(): boolean {
   return "storage" in navigator && typeof navigator.storage.getDirectory === "function";
 }

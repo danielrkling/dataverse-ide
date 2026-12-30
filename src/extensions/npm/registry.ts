@@ -24,6 +24,9 @@ export interface PackageVersion {
   module?: string;
   exports?: Record<string, unknown>;
   bin?: Record<string, string> | string;
+  os?: string | string[];
+  cpu?: string | string[];
+  libc?: string | string[];
 }
 
 export interface PackageManifest {
@@ -46,6 +49,8 @@ export interface ResolvedPackage {
   version: string;
   tarballUrl: string;
   dependencies: Record<string, string>;
+  integrity?: string;
+  shasum?: string;
 }
 
 const DEFAULT_REGISTRY = "https://registry.npmjs.org";

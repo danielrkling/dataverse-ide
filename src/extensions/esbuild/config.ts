@@ -44,6 +44,7 @@ import {
   configRelativePath,
   type ConfigPathOptions,
 } from "../shared/configPath.js";
+import type { EsbuildPluginSpec } from "./pluginSpec.js";
 import {
   BUILD_FORMATS,
   SOURCEMAP_MODES,
@@ -60,6 +61,35 @@ import {
 } from "../shared/configSchema.js";
 
 const CONFIG_FILE_NAME = "esbuild.config.json";
+
+/*
+ * Script config files are executed in the compiler worker and can export a
+ * plain esbuild config object, including live plugin objects/factories.
+ * Auto-detection probes these after the default JSON file, in this order.
+ */
+export const ESBUILD_SCRIPT_CONFIG_EXTENSIONS = [
+  ".ts",
+  ".mts",
+  ".cts",
+  ".js",
+  ".mjs",
+  ".cjs",
+] as const;
+
+export const ESBUILD_SCRIPT_CONFIG_CANDIDATES = [
+  "esbuild.config.ts",
+  "esbuild.config.mts",
+  "esbuild.config.cts",
+  "esbuild.config.js",
+  "esbuild.config.mjs",
+  "esbuild.config.cjs",
+] as const;
+
+export function isEsbuildScriptConfigPath(path: string): boolean {
+  const lower = path.toLowerCase();
+
+  return ESBUILD_SCRIPT_CONFIG_EXTENSIONS.some((extension) => lower.endsWith(extension));
+}
 
 export const CONFIG_PATH_OPTIONS: ConfigPathOptions = {
   section: "dataverseIde.esbuild",
@@ -111,6 +141,36 @@ const entryPointListSchema = v.pipe(
 );
 
 const bannerFooterSchema = v.union([v.string(), outputTextSchema]);
+
+const pluginListSchema = v.pipe(
+  v.array(v.unknown()),
+  v.transform((items): EsbuildPluginSpec[] => {
+    const specs: EsbuildPluginSpec[] = [];
+
+    for (const item of items) {
+      if (typeof item === "string") {
+        const from = item.trim();
+
+        if (from.length > 0) {
+          specs.push(from);
+        }
+
+        continue;
+      }
+
+      if (item != null && typeof item === "object" && !Array.isArray(item)) {
+        const record = item as Record<string, unknown>;
+        const from = typeof record.from === "string" ? record.from.trim() : "";
+
+        if (from.length > 0) {
+          specs.push({ from, ...("options" in record ? { options: record.options } : {}) });
+        }
+      }
+    }
+
+    return specs;
+  }),
+);
 
 const supportedSchema = v.pipe(
   v.record(v.string(), v.unknown()),
@@ -191,6 +251,14 @@ export const ESBUILD_CONFIG_SCHEMA = v.object({
   nodePaths: withDefault(workspacePathListSchema, []),
   packages: withDefault(v.picklist(["bundle", "external"] as const), "bundle"),
 
+  /*
+   * Workspace-resolved esbuild plugins. Script config files (esbuild.config.ts
+   * / .js) can also put live plugin objects/factories in this array; they are
+   * kept inside the compiler worker and stripped before config reaches the
+   * extension host.
+   */
+  plugins: withDefault(pluginListSchema, []),
+
   solid: withDefault(v.picklist(SOLID_COMPILERS), "off"),
 });
 
@@ -215,14 +283,19 @@ export function configRelativePathFor(vscode: typeof vscodeType, rootUri: vscode
  * file without destroying comments-as-JSON-keys or user formatting when
  * possible (we do a plain re-serialization; JSONC is not supported).
  */
-export async function readEsbuildConfig(
+export async function readEsbuildConfigAtPath(
   vscode: typeof vscodeType,
   rootUri: vscodeType.Uri,
+  relativePath: string,
 ): Promise<{ text: string | null; config: EsbuildConfig }> {
   let text: string | null = null;
 
   try {
-    const bytes = await vscode.workspace.fs.readFile(configFilePath(vscode, rootUri));
+    const uri = vscode.Uri.joinPath(
+      rootUri,
+      ...relativePath.split("/").filter((segment) => segment.length > 0),
+    );
+    const bytes = await vscode.workspace.fs.readFile(uri);
 
     text = new TextDecoder().decode(bytes);
   } catch {
@@ -233,6 +306,40 @@ export async function readEsbuildConfig(
     text,
     config: parseConfig(text, ESBUILD_CONFIG_SCHEMA, ESBUILD_DEFAULT_CONFIG),
   };
+}
+
+export async function readEsbuildConfig(
+  vscode: typeof vscodeType,
+  rootUri: vscodeType.Uri,
+): Promise<{ text: string | null; config: EsbuildConfig }> {
+  return readEsbuildConfigAtPath(vscode, rootUri, configRelativePathFor(vscode, rootUri));
+}
+
+/**
+ * Validate a plain config object produced by a script config file. Unlike
+ * JSON parsing, invalid shape is surfaced instead of silently falling back to
+ * defaults because the file is executable code the user expects to run.
+ */
+export function parseEsbuildConfigObject(value: unknown, sourceLabel: string): EsbuildConfig {
+  const result = v.safeParse(ESBUILD_CONFIG_SCHEMA, value);
+
+  if (!result.success) {
+    const details = result.issues
+      .slice(0, 4)
+      .map((issue) => {
+        const path =
+          issue.path != null && issue.path.length > 0
+            ? issue.path.map((item) => String(item.key)).join(".")
+            : "(root)";
+
+        return `${path}: ${issue.message}`;
+      })
+      .join("; ");
+
+    throw new Error(`${sourceLabel} is not a valid esbuild config: ${details}`);
+  }
+
+  return result.output;
 }
 
 /*
@@ -322,6 +429,7 @@ export async function updateEsbuildConfig(
     resolveExtensions: merged.resolveExtensions,
     nodePaths: merged.nodePaths,
     packages: merged.packages,
+    plugins: merged.plugins,
     solid: merged.solid,
   };
 

@@ -427,8 +427,13 @@ const forcePreventTransformAssets: Plugin = {
  * if the upstream pattern changes, the hook errors instead of silently
  * emitting a separate asset file.
  */
+let wasmInlineIsBuild = false;
+
 const webResourceWasmInline: Plugin = {
   name: "dataverse-ide-wasm-inline",
+  configResolved(config) {
+    wasmInlineIsBuild = config.command === "build";
+  },
   resolveId(id: string) {
     if (id === "virtual:esbuild-wasm-gzip-url" || id === "virtual:brotli-wasm-data-url") {
       return id;
@@ -439,6 +444,19 @@ const webResourceWasmInline: Plugin = {
   load(id: string) {
     if (id === "virtual:esbuild-wasm-gzip-url") {
       const wasmPath = path.join(import.meta.dirname, "node_modules/esbuild-wasm/esbuild.wasm");
+      const base64 = gzipSync(fs.readFileSync(wasmPath), { level: 9 }).toString("base64");
+
+      /*
+       * Dev serve has no emitted asset URL (`emitFile` is build-only), so use
+       * the same data-URL shape as the Node sanity mock. Production keeps the
+       * separate compressed web-resource asset to stay below Dataverse's
+       * per-file size limit.
+       */
+      if (!wasmInlineIsBuild) {
+        return `export default ${JSON.stringify(
+          `data:text/plain;charset=utf-8,${encodeURIComponent(base64)}`,
+        )};`;
+      }
 
       /*
        * A directly emitted asset is not subject to assetsInlineLimit, so this
@@ -447,7 +465,7 @@ const webResourceWasmInline: Plugin = {
       const referenceId = this.emitFile({
         type: "asset",
         name: "esbuild.wasm.gz.b64.txt",
-        source: gzipSync(fs.readFileSync(wasmPath), { level: 9 }).toString("base64"),
+        source: base64,
       });
 
       return `export default import.meta.ROLLUP_FILE_URL_${referenceId};`;

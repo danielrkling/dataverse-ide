@@ -6,7 +6,8 @@
  *     --format=esm \
  *     --alias:esbuild-wasm=./tests/esbuildNativeShim.mjs \
  *     --alias:virtual:esbuild-wasm-gzip-url=./tests/esbuildWasmBinaryMock.mjs \
- *     --external:esbuild --external:@babel/* --external:@solidjs/babel-plugin \
+ *     --external:esbuild --external:almostnode --external:just-bash \
+ *     --external:@babel/* --external:@solidjs/babel-plugin \
  *     --external:babel-preset-solid --external:@babel/preset-typescript \
  *     --external:typescript \
  *     --outfile=tmp-esbuild-session-sanity.mjs
@@ -411,3 +412,4 @@ assert.deepEqual(
 
 await session.dispose();
 console.log("esbuildBuildSession.sanity: all assertions passed");
+process.exit(0);

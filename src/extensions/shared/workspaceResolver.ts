@@ -9,13 +9,20 @@
 
 import {
   COMPANION_EXTENSIONS,
-  EXPORT_CONDITIONS,
   INDEX_TRAILS,
   hasFileExtension,
   normalizePath,
   parseJsonSafe,
   splitPackageSpec,
 } from "./packageResolver.js";
+
+/*
+ * The Node runtime behaves like Node (process.platform is linux), so package
+ * exports prefer node/import/require/default. "browser" is deliberately absent:
+ * packages such as sql.js put a browser-only fetch loader first when "browser"
+ * is active, while their default Node entry uses fs.
+ */
+const NODE_EXPORT_CONDITIONS = new Set(["node", "import", "require", "module", "default"]);
 
 export type WorkspaceReader = {
   /**
@@ -28,7 +35,7 @@ export type WorkspaceReader = {
 type PackageJson = Record<string, unknown>;
 
 export type PackageResolver = {
-  resolveBareImport: (specifier: string) => Promise<string | undefined>;
+  resolveBareImport: (specifier: string, fromDir?: string) => Promise<string | undefined>;
   resolvePackageImport: (specifier: string, importer: string) => Promise<string | undefined>;
 };
 
@@ -59,7 +66,7 @@ function resolveConditionalTarget(target: unknown): string | undefined {
   }
 
   for (const key of Object.keys(target as Record<string, unknown>)) {
-    if (!EXPORT_CONDITIONS.has(key)) {
+    if (!NODE_EXPORT_CONDITIONS.has(key)) {
       continue;
     }
 
@@ -338,45 +345,84 @@ export function createPackageResolver(reader: WorkspaceReader): PackageResolver 
     return resolveExportTarget(packageDirectory, substituted);
   }
 
-  async function resolveBareImport(specifier: string): Promise<string | undefined> {
+  async function resolveBareImport(specifier: string, fromDir = ""): Promise<string | undefined> {
     const { packageDir, subpath } = splitPackageSpec(specifier);
+    const packageName = packageDir.slice("node_modules/".length);
+    const importerSegments = normalizePath(fromDir)
+      .split("/")
+      .filter((part) => part.length > 0);
+    const candidateDirectories: string[] = [];
 
-    const manifestText = await reader.readText(`${packageDir}/package.json`);
-    const packageJson = manifestText != null ? parseJsonSafe(manifestText) : undefined;
+    /*
+     * Node walks ancestor node_modules directories closest-first, so a
+     * package's own nested dependency (for example Babel's private lru-cache)
+     * wins over a conflicting hoisted copy at the workspace root.
+     */
+    for (let index = importerSegments.length; index >= 0; index -= 1) {
+      const prefix = importerSegments.slice(0, index).join("/");
 
-    if (packageJson != null) {
-      /*
-       * exports is authoritative. Do not silently fall back to an internal
-       * file when a package declares exports but rejects the requested
-       * subpath.
-       */
-      if (packageJson.exports != null) {
-        return resolveExportsField(packageJson.exports, subpath, packageDir);
+      candidateDirectories.push(
+        prefix.length > 0 ? `${prefix}/node_modules/${packageName}` : `node_modules/${packageName}`,
+      );
+    }
+
+    for (const packageDirectory of candidateDirectories) {
+      const manifestText = await reader.readText(`${packageDirectory}/package.json`);
+
+      if (manifestText == null) {
+        continue;
       }
 
-      if (subpath.length > 0) {
-        return lookup(`${packageDir}/${subpath}`);
-      }
+      const packageJson = parseJsonSafe(manifestText);
 
-      for (const field of ["browser", "module", "main"]) {
-        const target = packageJson[field];
+      if (packageJson != null) {
+        /*
+         * exports is authoritative. Do not silently fall back to an internal
+         * file when a package declares exports but rejects the requested
+         * subpath.
+         */
+        if (packageJson.exports != null) {
+          return resolveExportsField(packageJson.exports, subpath, packageDirectory);
+        }
 
-        if (typeof target !== "string" || target.length === 0) {
-          continue;
+        if (subpath.length > 0) {
+          return lookup(`${packageDirectory}/${subpath}`);
         }
 
         /*
-         * Unlike "exports" targets, entry fields commonly omit the "./"
-         * prefix ("main": "dist/index.js").
+         * The Node runtime behaves like Node (process.platform is linux and
+         * package glue usually picks its fs branch), so prefer `main` and
+         * `module` before `browser`. Some WASI packages point `browser` at an
+         * ESM top-level-await bundle while their CJS `main` runs on Node.
          */
-        const resolved = await lookup(`${packageDir}/${target.replace(/^\.\//, "")}`);
+        for (const field of ["main", "module", "browser"]) {
+          const target = packageJson[field];
 
-        if (resolved != null) {
-          return resolved;
+          if (typeof target !== "string" || target.length === 0) {
+            continue;
+          }
+
+          /*
+           * Unlike "exports" targets, entry fields commonly omit the "./"
+           * prefix ("main": "dist/index.js").
+           */
+          const resolved = await lookup(`${packageDirectory}/${target.replace(/^\.\//, "")}`);
+
+          if (resolved != null) {
+            return resolved;
+          }
         }
       }
+
+      return subpath.length > 0
+        ? lookup(`${packageDirectory}/${subpath}`)
+        : lookup(packageDirectory);
     }
 
+    /*
+     * Last resort for extensionless / manifest-less package directories that
+     * are only addressable by direct probing at the workspace root.
+     */
     return subpath.length > 0 ? lookup(`${packageDir}/${subpath}`) : lookup(packageDir);
   }
 

@@ -45,6 +45,7 @@ const SHELL_HELP = `Dataverse shell commands:
   node [--eager|--lazy] <file> [args...]
                           run a JavaScript/TypeScript file
   node --version          print the browser Node version
+  wasm <file> [args...]   run a wasm32-wasip1 module from the workspace
   npm run <script>        run a package.json script
   npm test | npm start    shortcuts for the "test"/"start" scripts
   npm install [pkg...]    install dependencies through the npm extension
@@ -1059,6 +1060,55 @@ function createNodeCommand(options: ShellCommandOptions, defineCommand: DefineCo
   });
 }
 
+function createWasmCommand(options: ShellCommandOptions, defineCommand: DefineCommand) {
+  return defineCommand("wasm", async (args, ctx): Promise<ExecResult> => {
+    if (args.length === 0) {
+      return error("usage: wasm <file.wasm> [args...]");
+    }
+
+    if (args[0] === "--help" || args[0] === "-h") {
+      return ok("usage: wasm <file.wasm> [args...]\n");
+    }
+
+    const entry = args[0];
+    const argv = args.slice(1);
+    const streaming = options.output.isStreaming();
+    let stdout = "";
+    let stderr = "";
+
+    try {
+      const engine = await options.engine();
+      const exitCode = await engine.runWasiFile(entry, {
+        cwd: ctx.cwd,
+        argv,
+        env: ctx.exportedEnv,
+        level: options.level,
+        stdout: (data) => {
+          if (streaming) {
+            options.output.write(data);
+          } else {
+            stdout += data;
+          }
+        },
+        stderr: (data) => {
+          if (streaming) {
+            options.output.write(data);
+          } else {
+            stderr += data;
+          }
+        },
+        log: () => {
+          /* The terminal owns the prompt; runtime status stays out of it. */
+        },
+      });
+
+      return { stdout, stderr, exitCode };
+    } catch (runError) {
+      return error(`wasm: ${runError instanceof Error ? runError.message : String(runError)}`);
+    }
+  });
+}
+
 export async function createShellCommands(options: ShellCommandOptions): Promise<CustomCommand[]> {
   /*
    * Imported on first terminal creation rather than extension activation.
@@ -1069,6 +1119,7 @@ export async function createShellCommands(options: ShellCommandOptions): Promise
   const builtins = [
     ...createOpenCommands(options, defineCommand),
     createNodeCommand(options, defineCommand),
+    createWasmCommand(options, defineCommand),
     createNpmCommand(options, defineCommand),
     createNpxCommand(options, defineCommand),
   ];
