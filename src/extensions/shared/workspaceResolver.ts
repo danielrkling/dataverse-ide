@@ -24,6 +24,15 @@ import {
  */
 const NODE_EXPORT_CONDITIONS = new Set(["node", "import", "require", "module", "default"]);
 
+/*
+ * Packages whose published Node entry loads a native addon that cannot run in
+ * the browser workspace runtime. When the wasm replacement is installed, map
+ * the bare import onto it so tools such as Tailwind CLI work unchanged.
+ */
+const BROWSER_PACKAGE_ALIASES: Record<string, string> = {
+  lightningcss: "lightningcss-wasm",
+};
+
 export type WorkspaceReader = {
   /**
    * Reads a workspace-relative UTF-8 text file. Returns undefined when the
@@ -346,6 +355,12 @@ export function createPackageResolver(reader: WorkspaceReader): PackageResolver 
   }
 
   async function resolveBareImport(specifier: string, fromDir = ""): Promise<string | undefined> {
+    const alias = BROWSER_PACKAGE_ALIASES[specifier];
+
+    if (alias != null) {
+      specifier = alias;
+    }
+
     const { packageDir, subpath } = splitPackageSpec(specifier);
     const packageName = packageDir.slice("node_modules/".length);
     const importerSegments = normalizePath(fromDir)

@@ -257,25 +257,25 @@ body {
   color: #ffffff;
 }
 /*
- * Chat Bridge notifications list changed files one per line. The workbench
- * stylesheet collapses newlines here, so preserve them only for notifications
- * from this extension; other notifications keep the workbench default wrapping.
- * The offset helper must also preserve newlines so the toast height accounts
- * for every file line.
+ * Chat Bridge patch notifications list changed files one per line. The
+ * workbench normalizer strips newlines from notification text, so the
+ * extension inserts a zero-width legacy notification link between rows.
+ * Render that link as a zero-height block to create the line break, in both
+ * the toast message and the hidden offset helper used to measure its height.
  */
 .monaco-workbench
   .notifications-list-container
-  .monaco-list-row[aria-label*="Dataverse IDE Chat Bridge"]
-  .notification-list-item
-  .notification-list-item-message,
+  .notification-list-item-message
+  a[href="command:dataverseIde.chatBridge.notificationLineBreak"],
 .monaco-workbench
   .notifications-list-container
-  .monaco-list-row[aria-label*="Dataverse IDE Chat Bridge"]
-  .notification-list-item.expanded
-  .notification-list-item-message {
-  white-space: pre-line !important;
-}
-
-.monaco-workbench .notifications-list-container .notification-offset-helper {
-  white-space: pre-line;
+  .notification-offset-helper
+  a[href="command:dataverseIde.chatBridge.notificationLineBreak"] {
+  display: block;
+  height: 0;
+  overflow: hidden;
+  font-size: 0;
+  line-height: 0;
+  visibility: hidden;
+  pointer-events: none;
 }

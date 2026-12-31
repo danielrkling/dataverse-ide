@@ -174,6 +174,29 @@ export async function installPackages(
     );
   }
 
+  /*
+   * The browser runtime cannot load lightningcss's native addon. Install the
+   * wasm build alongside it at the same version; the workspace package
+   * resolver aliases `lightningcss` to it when present.
+   */
+  const lightningcss = resolved.get("lightningcss");
+
+  if (lightningcss != null && !resolved.has("lightningcss-wasm")) {
+    const resolveOptions = { onProgress, locked, includeOptional: true };
+
+    try {
+      await resolveTree(
+        "lightningcss-wasm",
+        lightningcss.version,
+        registry,
+        resolveOptions,
+        resolved,
+      );
+    } catch {
+      await resolveTree("lightningcss-wasm", "latest", registry, resolveOptions, resolved);
+    }
+  }
+
   const readInstalledVersion = async (packageName: string): Promise<string | undefined> => {
     const bytes = await fs
       .readFile([...packageNodeSegments(packageName), "package.json"].join("/"))

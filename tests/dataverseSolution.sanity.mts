@@ -29,9 +29,11 @@ import {
 } from "../src/extensions/dataverse/solution/pure.ts";
 
 import {
+  applyRolePlan,
   parseRoleSpec,
   desiredPrivilegeNames,
 } from "../src/extensions/dataverse/solution/roles.ts";
+import type { DataverseSolutionClient } from "../src/extensions/dataverse/solution/client.ts";
 
 import {
   clientDataToFlowSpec,
@@ -167,6 +169,34 @@ assert.throws(
   () => parseRoleSpec(JSON.stringify({ name: "Bad", tables: { x: { readd: "Global" } } })),
   /invalid/,
 );
+
+const rolePrivilegePayloads: unknown[] = [];
+const roleClient = {
+  async createRole() {
+    return { roleid: "role-1", name: role.name };
+  },
+  async replaceRolePrivileges(_roleId: string, privileges: unknown[]) {
+    rolePrivilegePayloads.push(privileges);
+  },
+  async addRolePrivileges(_roleId: string, privileges: unknown[]) {
+    rolePrivilegePayloads.push(privileges);
+  },
+  async addSolutionComponent() {},
+} as unknown as DataverseSolutionClient;
+
+const roleApplyResult = await applyRolePlan(roleClient, {
+  spec: role,
+  businessUnitId: "bu-1",
+  action: "create",
+  item: { kind: "role", action: "create", name: role.name },
+  desired: [{ name: "prvReadnew_project", depth: "Global", privilegeId: "priv-1" }],
+  syncMode: "replace",
+});
+
+assert.equal(roleApplyResult.result.created.length, 1);
+assert.deepEqual(rolePrivilegePayloads, [
+  [{ PrivilegeId: "priv-1", Depth: "Global", BusinessUnitId: "bu-1" }],
+]);
 
 const flowText = JSON.stringify({
   name: "Project approval",

@@ -1,7 +1,7 @@
 import * as v from "valibot";
 
 import { ROLE_SPEC_SCHEMA, formatIssues } from "./specs.js";
-import { ACTION_PREFIX, depthToEnum, normalizeDepth, parseTablePrivilege } from "./pure.js";
+import { ACTION_PREFIX, normalizeDepth, parseTablePrivilege } from "./pure.js";
 
 import type { DataverseSolutionClient } from "./client.js";
 import type { PrivilegeDepth, RoleSpec, SolutionApplyResult, SolutionPlanItem } from "./types.js";
@@ -258,7 +258,7 @@ export async function applyRolePlan(
     const syncMode = plan.syncMode;
     const privileges = plan.desired.map((item) => ({
       PrivilegeId: item.privilegeId,
-      Depth: depthToEnum(item.depth),
+      Depth: item.depth,
       BusinessUnitId: plan.businessUnitId,
     }));
 

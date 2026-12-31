@@ -243,6 +243,8 @@ export function createModuleLoader(options: {
   globalObject?: typeof globalThis;
   onConsole?: (method: string, args: unknown[]) => void;
   onRetry?: (message: string) => void;
+  /** Called between attempts, after a retry has been scheduled. */
+  beforeRetry?: () => Promise<void> | void;
 }): ModuleLoader {
   const { reader, runtimeFs, process } = options;
   const moduleGlobal = options.globalObject ?? globalThis;
@@ -916,7 +918,32 @@ return (${innerFunction}() {
 
       process.argv = ["node", resolved, ...args];
 
+      const hydrateProbes = async (
+        probes: Array<{ path: string; operation: "read" | "stat" | "readdir" }>,
+      ): Promise<boolean> => {
+        let hydrated = false;
+
+        for (const probe of probes) {
+          const key = `path:${probe.path}|${probe.operation}`;
+
+          if (attempted.has(key)) {
+            continue;
+          }
+
+          attempted.add(key);
+          options.onRetry?.(`reading '${probe.path}' from the workspace`);
+          await runtimeFs.hydrate(probe.path, probe.operation);
+          hydrated = true;
+        }
+
+        return hydrated;
+      };
+
       for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (attempt > 0) {
+          await options.beforeRetry?.();
+        }
+
         for (const key of Object.keys(moduleCache)) {
           delete moduleCache[key];
         }
@@ -925,6 +952,17 @@ return (${innerFunction}() {
 
         try {
           entryModule = await executeModuleAsync(resolved);
+
+          /*
+           * Packages commonly guard optional probes with try/catch, e.g.
+           * `try { require("./binding.wasi.cjs") } catch {}`. In lazy mode
+           * existsSync/readFileSync throw MissingPathError, which such a catch
+           * swallows before the loader can hydrate the path. Drain any probes
+           * recorded during the run and retry once they are hydrated.
+           */
+          if (await hydrateProbes(runtimeFs.takePendingProbes())) {
+            continue;
+          }
 
           return entryModule.exports;
         } catch (error) {
@@ -960,6 +998,11 @@ return (${innerFunction}() {
              * ENOENT/EISDIR error from the fs call.
              */
             await runtimeFs.hydrate(error.path, error.operation);
+            await hydrateProbes(runtimeFs.takePendingProbes());
+            continue;
+          }
+
+          if (await hydrateProbes(runtimeFs.takePendingProbes())) {
             continue;
           }
 

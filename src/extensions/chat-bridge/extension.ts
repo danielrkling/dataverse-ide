@@ -1,3 +1,6 @@
+import { getService } from "@codingame/monaco-vscode-api";
+import { StatusbarAlignment } from "@codingame/monaco-vscode-api/vscode/vs/workbench/services/statusbar/browser/statusbar";
+import { IStatusbarService } from "@codingame/monaco-vscode-api/vscode/vs/workbench/services/statusbar/browser/statusbar.service";
 import type * as vscodeType from "vscode";
 
 import { contributeExtensionManifest } from "../api.js";
@@ -101,7 +104,7 @@ export default {
         const picked = await context.vscode.window.showQuickPick(
           [
             {
-              label: "$(inbox) Smart Paste",
+              label: "$(clippy) Smart Paste",
               description: "Route the clipboard to a context request or patch",
               command: COMMAND_SMART_PASTE,
             },
@@ -133,20 +136,74 @@ export default {
       },
     );
 
-    const statusBar = context.vscode.window.createStatusBarItem(
-      "dataverseIde.chatBridge.status",
-      context.vscode.StatusBarAlignment.Right,
-      100,
-    );
+    /*
+     * Use compact status bar entries, the same mechanism as the Git/SCM
+     * status bar commands, to render a joined split button: the main Smart
+     * Paste action followed by a narrow dropdown button for more actions.
+     * The public createStatusBarItem API only supports numeric priorities,
+     * which cannot produce compact/joined entries.
+     */
+    const smartPasteId = "dataverseIde.chatBridge.smartPaste";
+    const moreActionsId = "dataverseIde.chatBridge.moreActions";
+    let statusEntries: vscodeType.Disposable[] = [];
 
-    statusBar.name = "Chat Bridge";
-    statusBar.text = "$(comment-discussion) Chat Bridge";
-    statusBar.tooltip =
-      "Chat Bridge actions: Smart Paste, Flatten Configured, Copy Configured, Edit Configured";
-    statusBar.command = COMMAND_SHOW_ACTIONS;
-    statusBar.show();
+    try {
+      const statusBarService = await getService(IStatusbarService);
 
-    disposables.push(showActionsCommand, statusBar);
+      const smartPasteEntry = statusBarService.addEntry(
+        {
+          name: "Chat Bridge Smart Paste",
+          text: "$(clippy) Smart Paste",
+          ariaLabel: "Chat Bridge Smart Paste",
+          tooltip: "Smart Paste from the clipboard (Ctrl+Alt+V / Cmd+Alt+V)",
+          command: COMMAND_SMART_PASTE,
+        },
+        smartPasteId,
+        StatusbarAlignment.RIGHT,
+        100,
+      );
+
+      const moreActionsEntry = statusBarService.addEntry(
+        {
+          name: "Chat Bridge More Actions",
+          text: "$(chevron-down)",
+          ariaLabel: "More Chat Bridge actions",
+          tooltip: "More Chat Bridge actions",
+          command: COMMAND_SHOW_ACTIONS,
+        },
+        moreActionsId,
+        StatusbarAlignment.RIGHT,
+        {
+          location: { id: smartPasteId, priority: 100 },
+          alignment: StatusbarAlignment.RIGHT,
+          compact: true,
+        },
+      );
+
+      statusEntries = [smartPasteEntry, moreActionsEntry];
+    } catch (error) {
+      context.outputChannel.appendLine(
+        `[chat-bridge] Could not create compact status bar entries: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+
+      const statusBar = context.vscode.window.createStatusBarItem(
+        "dataverseIde.chatBridge.status",
+        context.vscode.StatusBarAlignment.Right,
+        100,
+      );
+
+      statusBar.name = "Chat Bridge";
+      statusBar.text = "$(clippy) Smart Paste";
+      statusBar.tooltip =
+        "Chat Bridge actions: Smart Paste, Flatten Configured, Copy Configured, Edit Configured";
+      statusBar.command = COMMAND_SHOW_ACTIONS;
+      statusBar.show();
+      statusEntries = [statusBar];
+    }
+
+    disposables.push(showActionsCommand, ...statusEntries);
 
     context.outputChannel.appendLine("[chat-bridge] extension activated.");
 

@@ -232,15 +232,25 @@ export async function runProgramInCore(options: EngineCoreRunOptions): Promise<E
     ...options.env,
   };
   const workerThreads = await createWorkspaceWorkerThreads(options.mirrorRoot, runtimeEnv, {
-    prewarm: false,
+    /*
+     * WASI thread packages (for example Tailwind Oxide's scanner) spawn a
+     * worker synchronously from inside wasm. A browser Worker created while
+     * the parent is blocked in wasm cannot start until the parent yields, so
+     * prewarm the pool while this async setup phase can still yield.
+     */
+    prewarm: true,
     brokerSab: options.fsBrokerSab,
     writable: permissions.filesystem === "read-write",
   });
+  const resetWorkerThreads = (
+    workerThreads as { __dataverseResetWorkers?: () => Promise<void> } | undefined
+  )?.__dataverseResetWorkers;
   const loader = createModuleLoader({
     reader,
     runtimeFs,
     process: runtimeProcess,
     workerThreads,
+    beforeRetry: resetWorkerThreads,
     onConsole: (method, args) => {
       const message = args.map(formatArgument).join(" ");
 

@@ -342,6 +342,114 @@ const tlaLoader = createModuleLoader({
 const tlaExports = (await tlaLoader.run("src/tla-entry.mjs")) as { result: string };
 assert.equal(tlaExports.result, "tla-ok");
 
+/*
+ * Optional fs probes caught by package try/catch still hydrate and retry, and
+ * beforeRetry runs between attempts (used to replenish wasm worker pools).
+ */
+await writeFile(join(root, "src", "probe.txt"), "probe-ok\n");
+await writeFile(
+  join(root, "src", "probe.ts"),
+  [
+    'import { existsSync } from "node:fs";',
+    'let found = "caught";',
+    'try { found = existsSync("src/probe.txt") ? "yes" : "no"; } catch { found = "caught"; }',
+    'console.log("probe", found);',
+  ].join("\n"),
+);
+
+const probeOutput: string[] = [];
+const probeRetries: string[] = [];
+let beforeRetryCount = 0;
+const probeLoader = createModuleLoader({
+  reader,
+  runtimeFs: createRuntimeFs({ reader, cwd: "/" }),
+  process: createProcess({
+    cwd: "/",
+    onStdout: (data) => probeOutput.push(data),
+    onStderr: (data) => probeOutput.push(data),
+  }),
+  onConsole: (_method, args) => probeOutput.push(args.map(String).join(" ")),
+  onRetry: (message) => probeRetries.push(message),
+  beforeRetry: () => {
+    beforeRetryCount += 1;
+  },
+});
+
+await probeLoader.run("src/probe.ts");
+
+const probeLines = probeOutput.filter((line) => line.trim().length > 0);
+
+assert.equal(probeLines.at(-1), "probe yes");
+assert.ok(probeLines.includes("probe caught"));
+assert.ok(probeRetries.some((message) => message.includes("src/probe.txt")));
+assert.ok(beforeRetryCount > 0);
+
+/* statSync/lstatSync resolve absolute and relative paths like the async API. */
+await writeFile(
+  join(root, "src", "stat-sync.ts"),
+  [
+    'import { statSync } from "node:fs";',
+    'console.log("stat", statSync("/src/probe.txt").isFile());',
+  ].join("\n"),
+);
+
+const statOutput: string[] = [];
+const statLoader = createModuleLoader({
+  reader,
+  runtimeFs: createRuntimeFs({ reader, cwd: "/" }),
+  process: createProcess({
+    cwd: "/",
+    onStdout: (data) => statOutput.push(data),
+    onStderr: (data) => statOutput.push(data),
+  }),
+  onConsole: (_method, args) => statOutput.push(args.map(String).join(" ")),
+});
+
+await statLoader.run("src/stat-sync.ts");
+
+assert.deepEqual(
+  statOutput.filter((line) => line.trim().length > 0),
+  ["stat true"],
+);
+
+/*
+ * A directory learned only through one child must hydrate its full listing
+ * before readdirSync returns, or workspace scanners miss sibling files.
+ */
+await mkdir(join(root, "src", "listing"), { recursive: true });
+await writeFile(join(root, "src", "listing", "a.txt"), "a-ok\n");
+await writeFile(join(root, "src", "listing", "b.txt"), "b-ok\n");
+await writeFile(
+  join(root, "src", "listing.ts"),
+  [
+    'import { readFileSync, readdirSync } from "node:fs";',
+    'const content = readFileSync("src/listing/a.txt", "utf8").trim();',
+    'console.log("listing", content, readdirSync("src/listing").sort().join(","));',
+  ].join("\n"),
+);
+
+const listingOutput: string[] = [];
+const listingRetries: string[] = [];
+const listingLoader = createModuleLoader({
+  reader,
+  runtimeFs: createRuntimeFs({ reader, cwd: "/" }),
+  process: createProcess({
+    cwd: "/",
+    onStdout: (data) => listingOutput.push(data),
+    onStderr: (data) => listingOutput.push(data),
+  }),
+  onConsole: (_method, args) => listingOutput.push(args.map(String).join(" ")),
+  onRetry: (message) => listingRetries.push(message),
+});
+
+await listingLoader.run("src/listing.ts");
+
+assert.deepEqual(
+  listingOutput.filter((line) => line.trim().length > 0),
+  ["listing a-ok a.txt,b.txt"],
+);
+assert.ok(listingRetries.some((message) => message.includes("src/listing")));
+
 await rm(root, { recursive: true, force: true });
 
 console.log("OK - node-runtime loader, fs shim and flush behave as expected.");

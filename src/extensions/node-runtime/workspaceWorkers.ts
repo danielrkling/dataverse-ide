@@ -339,10 +339,41 @@ export async function createWorkspaceWorkerThreads(
 
   const handle = rootHandle;
   const threadOptions = options;
+  const liveWorkers = new Set<WorkspaceWorker>();
 
   class BoundWorkspaceWorker extends WorkspaceWorker {
     constructor(filename: string | URL, options?: WorkspaceWorkerOptions) {
       super(filename, options, handle, env, threadOptions);
+      liveWorkers.add(this);
+    }
+
+    override terminate(): Promise<number> {
+      liveWorkers.delete(this);
+      return super.terminate();
+    }
+  }
+
+  async function resetWorkers(): Promise<void> {
+    const stale = [...liveWorkers];
+    liveWorkers.clear();
+
+    for (const worker of stale) {
+      try {
+        await worker.terminate();
+      } catch {
+        /* Worker may already be terminated. */
+      }
+    }
+
+    /*
+     * A retry re-executes the module graph from scratch. Terminate workers
+     * spawned by the failed attempt and refill the prewarmed pool asynchronously
+     * before the next attempt can block inside wasm.
+     */
+    try {
+      await ensureWorkerPool();
+    } catch (error) {
+      console.warn("[workspace-worker] Could not replenish worker thread pool:", error);
     }
   }
 
@@ -355,6 +386,7 @@ export async function createWorkspaceWorkerThreads(
   return {
     ...base,
     Worker: BoundWorkspaceWorker,
+    __dataverseResetWorkers: resetWorkers,
     ...(baseDefault != null ? { default: { ...baseDefault, Worker: BoundWorkspaceWorker } } : {}),
   };
 }

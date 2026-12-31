@@ -108,8 +108,9 @@ Direct commands remain:
 - **`Chat Bridge: Preview Patch`**
 - **`Chat Bridge: Undo Last Apply`**, **`Redo Last Undo`**, **`Show Apply History`**
 
-The status bar **Chat Bridge** item opens the same quick actions: Smart Paste, Flatten Configured,
-Copy Configured, and Edit Configured (opens the `dataverseIde.flatten` settings).
+The status bar **Chat Bridge** control is a split button: **Smart Paste** runs directly, and the
+adjacent dropdown arrow opens the quick actions menu: Smart Paste, Flatten Configured, Copy
+Configured, and Edit Configured (opens the `dataverseIde.flatten` settings).
 
 ## Context requests
 

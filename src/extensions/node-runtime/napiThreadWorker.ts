@@ -12,6 +12,7 @@
 import { createProcess, worker_threads as workerThreadsShim } from "almostnode";
 
 import { lookupHandleEntry } from "../../workspace/handleFs.js";
+import { EAGER_FS_MAX_BYTES, EAGER_FS_MAX_FILES } from "./fsCache.js";
 import { normalizePath, type WorkspaceFs } from "./workspace.js";
 import { createRuntimeFs } from "./fsShim.js";
 import { FsBrokerClient, createBrokerWorkspaceFs } from "./fsBrokerClient.js";
@@ -199,6 +200,46 @@ function createRootReader(root: FileSystemDirectoryHandle): WorkspaceFs {
   };
 }
 
+const PRELOAD_EXCLUDED_DIRECTORIES = new Set([
+  "node_modules",
+  ".git",
+  "_git",
+  ".ide-build",
+  "dist",
+]);
+
+async function collectPreloadPaths(root: FileSystemDirectoryHandle): Promise<string[]> {
+  const paths: string[] = [];
+
+  async function visit(directory: FileSystemDirectoryHandle, prefix: string): Promise<void> {
+    if (paths.length >= EAGER_FS_MAX_FILES) {
+      return;
+    }
+
+    for await (const child of directory.values()) {
+      if (paths.length >= EAGER_FS_MAX_FILES) {
+        return;
+      }
+
+      const relativePath = prefix.length === 0 ? child.name : `${prefix}/${child.name}`;
+
+      if (child.kind === "directory") {
+        if (PRELOAD_EXCLUDED_DIRECTORIES.has(child.name)) {
+          continue;
+        }
+
+        await visit(child as FileSystemDirectoryHandle, relativePath);
+        continue;
+      }
+
+      paths.push(relativePath);
+    }
+  }
+
+  await visit(root, "");
+  return paths;
+}
+
 let runtimeReady = false;
 const queuedMessages: unknown[] = [];
 let messageListeners: Array<(data: unknown) => void> = [];
@@ -329,6 +370,22 @@ async function initialize(message: Extract<ParentIncoming, { type: "init" }>): P
       writable: message.writable === true,
       ...(broker != null ? { broker } : {}),
     });
+
+    if (broker == null && message.rootHandle != null) {
+      /*
+       * WASI code running on a wasm worker thread calls sync fs directly and
+       * cannot trigger the parent loader's hydrate-and-retry loop. Preload the
+       * workspace source tree (the same set eager mode caches) so scanners and
+       * compiler threads can read it synchronously.
+       */
+      try {
+        const paths = await collectPreloadPaths(message.rootHandle);
+        await runtimeFs.preload(paths, { maxBytes: EAGER_FS_MAX_BYTES });
+      } catch {
+        /* Preload is best-effort; module loading still uses the async reader. */
+      }
+    }
+
     const runtimeProcess = decorateRuntimeProcess(
       createProcess({
         cwd: "/",

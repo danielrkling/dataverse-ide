@@ -565,6 +565,162 @@ async function verifyRolldownAndFormatter(
   console.log("browser rolldown + oxc formatter: ok");
 }
 
+async function verifyTailwindCliWorkspace(page: import("playwright-core").Page): Promise<void> {
+  const result = (await page.evaluate(`(async () => {
+    const mirror = await import("/src/workspace/mirrorRuntime.ts");
+    const handleFs = await import("/src/workspace/handleFs.ts");
+    const { createModuleWorker } = await import("/src/util/moduleWorker.ts");
+    const { installPackages } = await import("/src/extensions/npm/installCore.ts");
+    const { startFsBroker, canUseFsBroker } = await import("/src/extensions/node-runtime/fsBrokerHost.ts");
+
+    const session = await mirror.createBrowserOnlyMirroredWorkspace({
+      name: "tailwind-cli-e2e-" + Date.now(),
+    });
+    const root = session.mirrorHandle;
+    const encoder = new TextEncoder();
+    const writeText = (filePath, content) =>
+      handleFs.writeHandleFile(root, filePath, encoder.encode(content));
+
+    await writeText(
+      "package.json",
+      JSON.stringify({ name: "tailwind-cli-e2e", version: "0.1.0", private: true }, null, 2),
+    );
+    await writeText("src/input.css", '@import "tailwindcss";\\n');
+    await writeText("src/app.html", '<div class="text-red-500 p-4">Hello</div>\\n');
+
+    const installed = await installPackages(
+      {
+        readFile: (filePath) => handleFs.readHandleFile(root, filePath),
+        writeFile: (filePath, content) =>
+          handleFs.writeHandleFile(root, filePath, content).then(() => undefined),
+        ensureDirectory: (dirPath) =>
+          handleFs.ensureHandleDirectory(root, dirPath).then(() => undefined),
+      },
+      {
+        specs: ["@tailwindcss/cli", "tailwindcss"],
+        save: false,
+        onProgress: () => {},
+      },
+      "devDependencies",
+    );
+
+    const runCli = async (broker) => {
+      const worker = createModuleWorker("/src/extensions/node-runtime/worker.ts", {
+        name: "tailwind-cli-worker",
+      });
+      const messages = [];
+      const done = new Promise((resolve) => {
+        worker.addEventListener("message", (event) => {
+          messages.push(event.data);
+          if (event.data?.type === "exit") resolve(event.data);
+        });
+      });
+      worker.postMessage({
+        type: "run",
+        runId: 1,
+        mirrorRoot: root,
+        fsBrokerSab: broker?.sab,
+        entryPath: "node_modules/@tailwindcss/cli/dist/index.mjs",
+        argv: ["-i", "src/input.css", "-o", "dist/out.css"],
+        level: "trusted",
+        fsCache: "lazy",
+        baseUrl: document.baseURI,
+        consoleToOutputChannel: false,
+        prefixConsole: false,
+      });
+      const timeout = new Promise((resolve) =>
+        setTimeout(() => resolve({ type: "timeout" }), 45000),
+      );
+      const exit = await Promise.race([done, timeout]);
+      worker.terminate();
+
+      let css = null;
+      try {
+        css = new TextDecoder().decode(
+          await handleFs.readHandleFile(root, "dist/out.css"),
+        );
+      } catch {}
+
+      return { exit, messages, css };
+    };
+
+    const lazy = await runCli(undefined);
+    const broker = canUseFsBroker() ? await startFsBroker(root, true) : undefined;
+    const brokered = await runCli(broker);
+    broker?.worker.terminate();
+
+    return {
+      brokerUsed: broker != null,
+      installed: installed.installed,
+      lazy,
+      brokered,
+    };
+  })()`)) as {
+    brokerUsed: boolean;
+    installed: string[];
+    lazy: {
+      exit: { type: string; exitCode?: number };
+      messages: Array<{ type: string; data?: string; line?: string }>;
+      css: string | null;
+    };
+    brokered: {
+      exit: { type: string; exitCode?: number };
+      messages: Array<{ type: string; data?: string; line?: string }>;
+      css: string | null;
+    };
+  };
+
+  const formatMessages = (
+    messages: Array<{ type: string; data?: string; line?: string }>,
+  ): string =>
+    messages
+      .filter(
+        (message) =>
+          message.type === "stdout" || message.type === "stderr" || message.type === "log",
+      )
+      .map((message) => message.data ?? message.line ?? "")
+      .join("");
+
+  assert(
+    result.installed.includes("lightningcss-wasm"),
+    `Tailwind CLI install did not include lightningcss-wasm: ${JSON.stringify(result.installed)}`,
+  );
+  assert(
+    result.installed.includes("@tailwindcss/oxide-wasm32-wasi"),
+    `Tailwind CLI install did not include oxide wasm: ${JSON.stringify(result.installed)}`,
+  );
+  assert.equal(
+    result.lazy.exit.type,
+    "exit",
+    `Tailwind CLI (lazy) did not finish:\n${formatMessages(result.lazy.messages)}`,
+  );
+  assert.equal(
+    result.lazy.exit.exitCode,
+    0,
+    `Tailwind CLI (lazy) failed:\n${formatMessages(result.lazy.messages)}`,
+  );
+  assert(
+    result.lazy.css?.includes(".text-red-500") === true,
+    `Tailwind CLI (lazy) output missing utility:\n${formatMessages(result.lazy.messages)}`,
+  );
+  assert.equal(
+    result.brokered.exit.type,
+    "exit",
+    `Tailwind CLI (broker) did not finish:\n${formatMessages(result.brokered.messages)}`,
+  );
+  assert.equal(
+    result.brokered.exit.exitCode,
+    0,
+    `Tailwind CLI (broker) failed:\n${formatMessages(result.brokered.messages)}`,
+  );
+  assert(
+    result.brokered.css?.includes(".text-red-500") === true,
+    `Tailwind CLI (broker) output missing utility:\n${formatMessages(result.brokered.messages)}`,
+  );
+
+  console.log(`browser Tailwind CLI workspace (broker=${result.brokerUsed}): ok`);
+}
+
 async function main(): Promise<void> {
   const chrome = findChromiumExecutable();
 
@@ -774,6 +930,7 @@ async function main(): Promise<void> {
 
     await verifyWorkerDataverseApi(page, baseUrl, browserLogs, apiHits);
     await verifyRolldownAndFormatter(page, baseUrl, browserLogs);
+    await verifyTailwindCliWorkspace(page);
     await verifyHangWatchdog(page, baseUrl, browserLogs);
     await context.close();
   } finally {

@@ -634,6 +634,15 @@ function lineStats(
 
 const MAX_NOTIFICATION_FILES = 8;
 
+/*
+ * Workbench notifications flatten newlines to spaces before rendering, so
+ * `\n` cannot create file rows in the toast. Legacy notification links are
+ * rendered as anchors; a zero-width command link styled as a block element in
+ * src/style.css gives us a reliable line break without changing the message
+ * text shown to the user.
+ */
+const NOTIFICATION_LINE_BREAK = "[\u200b](command:dataverseIde.chatBridge.notificationLineBreak)";
+
 function formatNotificationFiles(files: AppliedFile[]): string {
   if (files.length === 0) {
     return "";
@@ -650,7 +659,7 @@ function formatNotificationFiles(files: AppliedFile[]): string {
     lines.push(`… and ${files.length - MAX_NOTIFICATION_FILES} more file(s)`);
   }
 
-  return lines.join("\n");
+  return lines.join(NOTIFICATION_LINE_BREAK);
 }
 
 function formatNotificationTotals(files: AppliedFile[]): string {
@@ -2096,7 +2105,8 @@ export default {
 
         let choice: string | undefined;
         const notificationFiles = formatNotificationFiles(outcome.applied);
-        const notificationList = notificationFiles === "" ? "" : `\n${notificationFiles}`;
+        const notificationList =
+          notificationFiles === "" ? "" : `${NOTIFICATION_LINE_BREAK}${notificationFiles}`;
         const notificationTotals = formatNotificationTotals(outcome.applied);
 
         if (outcome.failures.length > 0) {
@@ -2273,6 +2283,10 @@ export default {
     }
 
     const disposables: vscodeType.Disposable[] = [
+      vscode.commands.registerCommand(
+        "dataverseIde.chatBridge.notificationLineBreak",
+        () => undefined,
+      ),
       vscode.commands.registerCommand(COMMAND_APPLY_CLIPBOARD, applyFromClipboard),
       vscode.commands.registerCommand(COMMAND_APPLY_SELECTED, applySelectedFromClipboard),
       vscode.commands.registerCommand(COMMAND_APPLY_EDITOR, applyFromEditor),

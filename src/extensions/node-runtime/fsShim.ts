@@ -72,6 +72,13 @@ export type RuntimeFs = {
   fs: Record<string, unknown>;
   promises: Record<string, unknown>;
   hydrate: (path: string, operation: Operation) => Promise<boolean>;
+  /**
+   * Sync operations that missed the cache and may have been caught by package
+   * code (for example `fs.existsSync` optional probes). The loader hydrates
+   * these and retries so try/catch around a probe cannot silently select the
+   * wrong fallback branch in lazy mode.
+   */
+  takePendingProbes: () => Array<{ path: string; operation: Operation }>;
   /** Eagerly populate the sync-fs cache for the given workspace paths. */
   preload: (paths: string[], options?: PreloadOptions) => Promise<PreloadResult>;
   waitForIdle: () => Promise<void>;
@@ -293,6 +300,15 @@ export function createRuntimeFs(options: {
   const writable = options.writable ?? true;
   const broker = options.broker;
   let pendingOperations = 0;
+  const pendingProbes = new Map<string, Operation>();
+
+  function missingPath(path: string, operation: Operation): MissingPathError {
+    if (broker == null) {
+      pendingProbes.set(path, operation);
+    }
+
+    return new MissingPathError(path, operation);
+  }
 
   /*
    * Track in-flight workspace operations so the engine can wait for async
@@ -489,6 +505,8 @@ export function createRuntimeFs(options: {
   async function hydrate(path: string, operation: Operation): Promise<boolean> {
     const normalized = normalizePath(path);
 
+    pendingProbes.delete(normalized);
+
     if (deleted.has(normalized) || absent.has(normalized)) {
       return false;
     }
@@ -496,6 +514,17 @@ export function createRuntimeFs(options: {
     const stat = await reader.stat(normalized);
 
     if (stat == null) {
+      /*
+       * Directories created only in the sync overlay (for example by
+       * writeFileSync("new-dir/file.txt")) do not exist in the workspace yet
+       * but are already known to the runtime; treat their listing as complete
+       * instead of caching them as absent.
+       */
+      if (directories.has(normalized)) {
+        hydratedDirectories.add(normalized);
+        return true;
+      }
+
       absent.add(normalized);
       return false;
     }
@@ -593,6 +622,15 @@ export function createRuntimeFs(options: {
       bytesLoaded += bytes.length;
     }
 
+    /*
+     * Eager preload intentionally snapshots the listed paths; treat the
+     * directories it created as ready for sync listings instead of requiring
+     * a later readdir hydration that would duplicate the eager load.
+     */
+    for (const directory of directories.keys()) {
+      hydratedDirectories.add(directory);
+    }
+
     return { files: loaded, bytes: bytesLoaded, skipped };
   }
 
@@ -604,7 +642,17 @@ export function createRuntimeFs(options: {
         throw notFound(path, "scandir");
       }
 
-      throw new MissingPathError(path, "readdir");
+      throw missingPath(path, "readdir");
+    }
+
+    /*
+     * A directory may exist in the map only because a child path was learned
+     * (for example ensureDirectory() while hydrating a file). Its listing is
+     * partial until readdir hydration completes; returning it would hide
+     * sibling files from workspace tools such as Tailwind's scanner.
+     */
+    if (!hydratedDirectories.has(path)) {
+      throw missingPath(path, "readdir");
     }
 
     return [...entries].sort();
@@ -639,7 +687,11 @@ export function createRuntimeFs(options: {
       throw notFound(path);
     }
 
-    throw new MissingPathError(path, "stat");
+    throw missingPath(path, "stat");
+  }
+
+  function statSync(pathLike: PathLike): RuntimeStats {
+    return statOf(resolvePath(pathLike));
   }
 
   function readFileSync(
@@ -662,7 +714,7 @@ export function createRuntimeFs(options: {
         throw pathError(directories.has(path) ? "EISDIR" : "ENOENT", "open", path);
       }
 
-      throw new MissingPathError(path, "read");
+      throw missingPath(path, "read");
     }
 
     const encoding = encodingOf(options);
@@ -710,7 +762,7 @@ export function createRuntimeFs(options: {
       return true;
     }
 
-    throw new MissingPathError(path, "stat");
+    throw missingPath(path, "stat");
   }
 
   function mkdirSync(
@@ -744,7 +796,7 @@ export function createRuntimeFs(options: {
         throw notFound(parent, "mkdir");
       }
 
-      throw new MissingPathError(parent, "stat");
+      throw missingPath(parent, "stat");
     }
 
     if (directories.has(path)) {
@@ -813,7 +865,7 @@ export function createRuntimeFs(options: {
         throw notFound(path, "unlink");
       }
 
-      throw new MissingPathError(path, "read");
+      throw missingPath(path, "read");
     }
 
     files.delete(path);
@@ -838,7 +890,7 @@ export function createRuntimeFs(options: {
         throw notFound(path, "rmdir");
       }
 
-      throw new MissingPathError(path, "readdir");
+      throw missingPath(path, "readdir");
     }
 
     if ((directories.get(path)?.size ?? 0) > 0) {
@@ -891,7 +943,7 @@ export function createRuntimeFs(options: {
       throw notFound(path, "rm");
     }
 
-    throw new MissingPathError(path, "read");
+    throw missingPath(path, "read");
   }
 
   function renameSync(fromLike: PathLike, toLike: PathLike): void {
@@ -930,7 +982,7 @@ export function createRuntimeFs(options: {
       throw notFound(from, "rename");
     }
 
-    throw new MissingPathError(from, "read");
+    throw missingPath(from, "read");
   }
 
   function copyFileSync(fromLike: PathLike, toLike: PathLike): void {
@@ -950,7 +1002,7 @@ export function createRuntimeFs(options: {
         throw notFound(from, "copyfile");
       }
 
-      throw new MissingPathError(from, "read");
+      throw missingPath(from, "read");
     }
 
     writeFileSync(to, new Uint8Array(bytes));
@@ -972,7 +1024,7 @@ export function createRuntimeFs(options: {
         throw notFound(path, "realpath");
       }
 
-      throw new MissingPathError(path, "stat");
+      throw missingPath(path, "stat");
     }
 
     return path;
@@ -1001,7 +1053,7 @@ export function createRuntimeFs(options: {
       throw notFound(path, "access");
     }
 
-    throw new MissingPathError(path, "stat");
+    throw missingPath(path, "stat");
   }
 
   function mkdtempSync(prefixLike: PathLike): string {
@@ -1085,7 +1137,7 @@ export function createRuntimeFs(options: {
         throw notFound(path, "open");
       }
 
-      throw new MissingPathError(path, "read");
+      throw missingPath(path, "read");
     }
 
     if (directories.has(path)) {
@@ -1226,7 +1278,7 @@ export function createRuntimeFs(options: {
           throw notFound(path, "open");
         }
 
-        throw new MissingPathError(path, "read");
+        throw missingPath(path, "read");
       }
     }
 
@@ -1683,8 +1735,8 @@ export function createRuntimeFs(options: {
     existsSync,
     mkdirSync,
     readdirSync,
-    statSync: statOf,
-    lstatSync: statOf,
+    statSync,
+    lstatSync: statSync,
     unlinkSync,
     rmdirSync,
     rmSync,
@@ -1940,6 +1992,17 @@ export function createRuntimeFs(options: {
     return { applied, errors, changed };
   }
 
+  function takePendingProbes(): Array<{ path: string; operation: Operation }> {
+    const probes = [...pendingProbes.entries()].map(([path, operation]) => ({
+      path,
+      operation,
+    }));
+
+    pendingProbes.clear();
+
+    return probes;
+  }
+
   function reset(): void {
     files.clear();
     stats.clear();
@@ -1950,12 +2013,14 @@ export function createRuntimeFs(options: {
     overlay.length = 0;
     changedPaths.clear();
     descriptors.clear();
+    pendingProbes.clear();
   }
 
   return {
     fs,
     promises,
     hydrate,
+    takePendingProbes,
     preload,
     waitForIdle,
     flush,

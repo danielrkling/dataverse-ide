@@ -751,7 +751,7 @@ export class DataverseSolutionClient {
 
   async replaceRolePrivileges(
     roleId: string,
-    privileges: { PrivilegeId: string; Depth: number; BusinessUnitId: string }[],
+    privileges: { PrivilegeId: string; Depth: PrivilegeDepth; BusinessUnitId: string }[],
   ): Promise<void> {
     await this.requestVoid(`/roles(${roleId})/Microsoft.Dynamics.CRM.ReplacePrivilegesRole`, {
       method: "POST",
@@ -762,7 +762,7 @@ export class DataverseSolutionClient {
 
   async addRolePrivileges(
     roleId: string,
-    privileges: { PrivilegeId: string; Depth: number; BusinessUnitId: string }[],
+    privileges: { PrivilegeId: string; Depth: PrivilegeDepth; BusinessUnitId: string }[],
   ): Promise<void> {
     await this.requestVoid(`/roles(${roleId})/Microsoft.Dynamics.CRM.AddPrivilegesRole`, {
       method: "POST",
